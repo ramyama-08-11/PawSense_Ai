@@ -16,7 +16,7 @@ import threading
 import time
 
 from extensions import db
-from models import User, ChatSession, Message
+from models import User, ChatSession, Message, TranslationCache
 try:
     from reportlab.lib.pagesizes import letter
     from reportlab.pdfgen import canvas
@@ -30,6 +30,21 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from image_generator import detect_image_intent, generate_pet_image, enhance_prompt, IMAGE_STYLES
 from pdf_generator import generate_session_pdf, generate_single_message_pdf, detect_pdf_intent
+from multilingual_nlp import (
+    SUPPORTED_LANGUAGES,
+    get_supported_languages,
+    normalize_language_name,
+    get_language_meta,
+    get_nlp_capabilities,
+    preprocess_text,
+    tokenize_text,
+    detect_language,
+    analyze_intent_and_context,
+    build_context_window,
+    translate_text,
+    build_multilingual_system_instruction,
+    _needs_script_enforcement,
+)
 
 load_dotenv()
 
@@ -204,9 +219,155 @@ with app.app_context():
                 conn.execute(text("ALTER TABLE message ADD COLUMN image_captions TEXT"))
             except Exception:
                 pass
+        if 'language' not in cols:
+            try:
+                conn.execute(text("ALTER TABLE message ADD COLUMN language VARCHAR(30)"))
+            except Exception:
+                pass
+        if 'detected_language' not in cols:
+            try:
+                conn.execute(text("ALTER TABLE message ADD COLUMN detected_language VARCHAR(30)"))
+            except Exception:
+                pass
+        # Ensure user.preferred_language exists
+        try:
+            u_res = conn.execute(text("PRAGMA table_info('user')"))
+            u_cols = [r._mapping['name'] if hasattr(r, '_mapping') and 'name' in r._mapping else (r['name'] if 'name' in r else None) for r in u_res]
+        except Exception:
+            u_cols = []
+        if 'preferred_language' not in u_cols:
+            try:
+                conn.execute(text("ALTER TABLE user ADD COLUMN preferred_language VARCHAR(30) DEFAULT 'Auto'"))
+            except Exception:
+                pass
+        try:
+            conn.commit()
+        except Exception:
+            pass
         conn.close()
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Multilingual NLP Cache & Gemini Helpers
+# ---------------------------------------------------------------------------
+def _db_get_translation_cache(cache_key):
+    try:
+        row = TranslationCache.query.filter_by(cache_key=cache_key).first()
+        if row:
+            return {
+                'translated_text': row.translated_text,
+                'source_language': row.source_language,
+                'target_language': row.target_language,
+                'provider': row.provider,
+            }
+    except Exception as exc:
+        print(f"TranslationCache read warning: {exc}")
+    return None
+
+
+def _db_set_translation_cache(cache_key, source_lang, target_lang, source_text, translated_text, provider):
+    try:
+        existing = TranslationCache.query.filter_by(cache_key=cache_key).first()
+        if existing:
+            existing.translated_text = translated_text
+            existing.provider = provider
+        else:
+            row = TranslationCache(
+                cache_key=cache_key,
+                source_language=source_lang,
+                target_language=target_lang,
+                source_text=source_text,
+                translated_text=translated_text,
+                provider=provider,
+            )
+            db.session.add(row)
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        print(f"TranslationCache write warning: {exc}")
+
+
+def _call_gemini_text(prompt, image_path=None, enable_search=False):
+    """Low-level Gemini generator supporting multimodal input and optional web search grounding."""
+    active_key = get_gemini_api_key()
+    if not active_key:
+        return None
+
+    prompt_parts = [prompt]
+    if image_path:
+        try:
+            import PIL.Image
+            full_img_path = os.path.join(app.root_path, image_path)
+            if os.path.isfile(full_img_path):
+                img = PIL.Image.open(full_img_path)
+                prompt_parts.append(img)
+        except Exception:
+            pass
+
+    use_search = enable_search or (os.getenv('ENABLE_WEB_SEARCH', '').lower() in ('1', 'true', 'yes'))
+    model_candidates = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+    last_err = None
+    for m_name in model_candidates:
+        try:
+            if use_search:
+                try:
+                    model = genai.GenerativeModel(m_name, tools='google_search_retrieval')
+                    response = model.generate_content(prompt_parts)
+                except Exception:
+                    model = genai.GenerativeModel(m_name)
+                    response = model.generate_content(prompt_parts)
+            else:
+                model = genai.GenerativeModel(m_name)
+                response = model.generate_content(prompt_parts)
+            txt = extract_model_response_text(response)
+            if txt:
+                return txt
+        except Exception as m_err:
+            last_err = m_err
+            err_str = str(m_err)
+            if "leaked" in err_str.lower() or "PERMISSION_DENIED" in err_str or "API_KEY_INVALID" in err_str:
+                raise m_err
+            continue
+    if last_err:
+        raise last_err
+    return None
+
+
+def _get_current_user():
+    uid = session.get('user_id')
+    if not uid:
+        return None
+    try:
+        return User.query.get(uid)
+    except Exception:
+        return None
+
+
+def resolve_user_language(requested_language, user=None):
+    """Resolve effective language selection ('Auto' or supported language name)."""
+    if requested_language is not None and str(requested_language).strip() != '':
+        return normalize_language_name(requested_language, allow_auto=True)
+    if user and getattr(user, 'preferred_language', None):
+        return normalize_language_name(user.preferred_language, allow_auto=True)
+    return normalize_language_name(os.getenv('DEFAULT_LANGUAGE', 'Auto'), allow_auto=True)
+
+
+def run_translation(text, target_lang, source_lang='Auto', protect_entities=True):
+    """Convenience wrapper calling multilingual_nlp.translate_text with app's Gemini & DB cache."""
+    gemini_fn = None
+    if get_gemini_api_key():
+        gemini_fn = lambda p: _call_gemini_text(p, enable_search=False)
+    return translate_text(
+        text=text,
+        target_lang=target_lang,
+        source_lang=source_lang,
+        gemini_callable=gemini_fn,
+        cache_getter=_db_get_translation_cache,
+        cache_setter=_db_set_translation_cache,
+        protect_entities=protect_entities,
+    )
 
 
 def haversine_distance(lat1, lon1, lat2, lon2):
@@ -436,8 +597,15 @@ def index():
         session.pop('user_id', None)
         return redirect(url_for('login'))
 
-    # Pass the browser-restricted key to the frontend for Maps JS (if present)
-    return render_template('index.html', user=user, google_browser_key=GOOGLE_BROWSER_KEY or '')
+    # Pass the browser-restricted key and user language preferences to frontend
+    pref_lang = normalize_language_name(getattr(user, 'preferred_language', 'Auto'), allow_auto=True)
+    return render_template(
+        'index.html',
+        user=user,
+        google_browser_key=GOOGLE_BROWSER_KEY or '',
+        preferred_language=pref_lang,
+        supported_languages=get_supported_languages(),
+    )
 
 @app.route('/signup', methods=['GET', 'POST'])
 def signup():
@@ -790,9 +958,136 @@ def get_messages(session_id):
             'image_paths': (json.loads(m.image_paths) if getattr(m, 'image_paths', None) else None),
             'image_captions': (json.loads(m.image_captions) if getattr(m, 'image_captions', None) else None),
             'structured': structured_obj,
+            'language': getattr(m, 'language', None),
+            'detected_language': getattr(m, 'detected_language', None),
             'created_at': m.created_at.isoformat()
         })
     return jsonify(out)
+
+
+# ---------------------------------------------------------------------------
+# Multilingual NLP API Routes
+# ---------------------------------------------------------------------------
+@app.route('/api/languages', methods=['GET'])
+def api_languages():
+    """Return all supported languages, NLP capabilities, and current user preference."""
+    user = _get_current_user()
+    pref = normalize_language_name(getattr(user, 'preferred_language', 'Auto'), allow_auto=True) if user else 'Auto'
+    return jsonify({
+        'languages': get_supported_languages(),
+        'preferred_language': pref,
+        'capabilities': get_nlp_capabilities(),
+    })
+
+
+@app.route('/api/user/language', methods=['GET', 'POST', 'PUT'])
+def api_user_language():
+    """Fetch or persist the logged-in user's preferred language in the database."""
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    user = _get_current_user()
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+
+    if request.method == 'GET':
+        return jsonify({
+            'preferred_language': normalize_language_name(getattr(user, 'preferred_language', 'Auto'), allow_auto=True),
+            'languages': get_supported_languages(),
+        })
+
+    data = request.get_json(silent=True) or request.form
+    raw_lang = data.get('language') or data.get('preferred_language') or 'Auto'
+    norm_lang = normalize_language_name(raw_lang, allow_auto=True)
+    user.preferred_language = norm_lang
+    try:
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        return jsonify({'error': f'Failed to save language preference: {exc}'}), 500
+    return jsonify({'success': True, 'preferred_language': norm_lang})
+
+
+@app.route('/api/nlp/detect', methods=['POST'])
+def api_nlp_detect():
+    """Expose automatic language detection, preprocessing, tokenization, and intent analysis."""
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or request.form
+    raw_text = (data.get('text') or '').strip()
+    if not raw_text:
+        return jsonify({'error': 'Text is required'}), 400
+    use_ai = str(data.get('use_ai', 'true')).lower() in ('1', 'true', 'yes')
+    ai_fn = (lambda p: _call_gemini_text(p, enable_search=False)) if (use_ai and get_gemini_api_key()) else None
+    clean = preprocess_text(raw_text)
+    tok = tokenize_text(clean)
+    det = detect_language(clean, use_ai_refiner=use_ai, ai_callable=ai_fn)
+    intent = analyze_intent_and_context(clean)
+    return jsonify({
+        'preprocessed_text': clean,
+        'detection': det,
+        'tokenization': tok,
+        'intent': intent,
+    })
+
+
+@app.route('/api/translate', methods=['POST'])
+def api_translate():
+    """
+    Translate an existing chatbot message (or arbitrary text) into target_language
+    WITHOUT regenerating the AI response. Uses DB + LRU cache and medical entity protection.
+    """
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    data = request.get_json(silent=True) or request.form
+    message_id = data.get('message_id')
+    raw_text = data.get('text')
+    target_lang = data.get('target_language') or data.get('language')
+    source_lang = data.get('source_language') or 'Auto'
+
+    if not target_lang:
+        return jsonify({'error': 'target_language is required'}), 400
+
+    norm_target = normalize_language_name(target_lang, allow_auto=False)
+    text_to_translate = None
+
+    if message_id:
+        try:
+            msg = Message.query.get(int(message_id))
+        except Exception:
+            msg = None
+        if not msg:
+            return jsonify({'error': 'Message not found'}), 404
+        chat_session = ChatSession.query.get(msg.session_id)
+        if not chat_session or chat_session.user_id != session['user_id']:
+            return jsonify({'error': 'Forbidden'}), 403
+        text_to_translate = msg.content
+        if source_lang == 'Auto' and getattr(msg, 'language', None):
+            source_lang = msg.language
+    elif raw_text:
+        text_to_translate = str(raw_text)
+    else:
+        return jsonify({'error': 'message_id or text is required'}), 400
+
+    result = run_translation(
+        text=text_to_translate,
+        target_lang=norm_target,
+        source_lang=source_lang,
+        protect_entities=True,
+    )
+    meta = get_language_meta(norm_target)
+    return jsonify({
+        'original_text': text_to_translate,
+        'translated_text': result['translated_text'],
+        'source_language': result['source_language'],
+        'target_language': result['target_language'],
+        'target_native_name': meta['native_name'],
+        'speech_code': meta['speech_code'],
+        'provider': result['provider'],
+        'cached': result['cached'],
+        'fallback_used': result['fallback_used'],
+        'warning': result['warning'],
+    })
 
 @app.route('/api/transcribe', methods=['POST'])
 def transcribe_audio_route():
@@ -811,7 +1106,29 @@ def transcribe_audio_route():
     if ';' in mime_type:
         mime_type = mime_type.split(';')[0].strip()
 
-    # 1. Primary: Gemini Multimodal audio transcription (uses user's GOOGLE_API_KEY from AI Studio)
+    user = _get_current_user()
+    selected_lang = resolve_user_language(request.form.get('language'), user)
+    lang_hint = (
+        f"The speaker may be speaking in {selected_lang} or mixing it with English. "
+        if selected_lang != 'Auto'
+        else "Automatically detect the spoken language (English, Kannada, Hindi, Tamil, Telugu, Malayalam, or Marathi). "
+    )
+
+    def _build_transcript_response(transcript_text, provider_name):
+        clean_t = preprocess_text(transcript_text)
+        det = detect_language(clean_t)
+        det_lang = det.get('language', 'English')
+        det_meta = get_language_meta(det_lang)
+        return jsonify({
+            'transcript': clean_t,
+            'detected_language': det_lang,
+            'language_code': det_meta['code'],
+            'speech_code': det_meta['speech_code'],
+            'is_mixed': det.get('is_mixed', False),
+            'provider': provider_name,
+        })
+
+    # 1. Primary: Gemini Multimodal multilingual audio transcription
     active_key = get_gemini_api_key()
     if active_key:
         try:
@@ -819,8 +1136,9 @@ def transcribe_audio_route():
                 try:
                     m = genai.GenerativeModel(m_name)
                     prompt = (
-                        "Transcribe the spoken words in this audio clip into clean plain text for a pet assistant message. "
-                        "Return ONLY the exact transcribed text, nothing else."
+                        f"Transcribe the spoken words in this audio clip accurately in its native script "
+                        f"for a pet assistant message. {lang_hint}"
+                        f"Return ONLY the exact transcribed text, nothing else."
                     )
                     resp = m.generate_content([
                         prompt,
@@ -828,14 +1146,14 @@ def transcribe_audio_route():
                     ])
                     transcript = resp.text.strip() if (resp and resp.text) else ""
                     if transcript:
-                        return jsonify({'transcript': transcript})
+                        return _build_transcript_response(transcript, 'gemini_multimodal_stt')
                 except Exception as m_err:
                     print(f"Gemini audio transcription with {m_name} failed: {m_err}")
                     continue
         except Exception as e:
             print(f"Gemini audio transcription error: {e}")
 
-    # 2. Secondary fallback: Google Cloud Speech API (if GOOGLE_SERVER_KEY is explicitly set)
+    # 2. Secondary fallback: Google Cloud Speech API (supports regional Indic languages)
     if GOOGLE_SERVER_KEY:
         try:
             encoding_map = {
@@ -849,11 +1167,22 @@ def transcribe_audio_route():
             }
             encoding = encoding_map.get(mime_type, 'WEBM_OPUS')
             sample_rate = 48000 if encoding in {'WEBM_OPUS', 'OGG_OPUS'} else 44100 if encoding == 'MP3' else 16000
+            primary_speech_code = (
+                get_language_meta(selected_lang)['speech_code']
+                if selected_lang != 'Auto'
+                else 'en-IN'
+            )
+            alt_codes = [
+                meta['speech_code']
+                for name, meta in SUPPORTED_LANGUAGES.items()
+                if meta['speech_code'] != primary_speech_code
+            ][:3]
             payload = {
                 'config': {
                     'encoding': encoding,
                     'sampleRateHertz': sample_rate,
-                    'languageCode': 'en-US',
+                    'languageCode': primary_speech_code,
+                    'alternativeLanguageCodes': alt_codes,
                     'enableAutomaticPunctuation': True,
                 },
                 'audio': {'content': base64.b64encode(audio_bytes).decode('utf-8')}
@@ -871,59 +1200,56 @@ def transcribe_audio_route():
                     if alternatives:
                         transcript = alternatives[0].get('transcript', '').strip()
                         if transcript:
-                            return jsonify({'transcript': transcript})
+                            return _build_transcript_response(transcript, 'google_cloud_stt')
         except Exception as exc:
             print(f'Google Cloud Speech API failed: {exc}')
 
     return jsonify({'error': 'No speech recognized. Please speak into the microphone or type your message.'}), 422
 
 
-def generate_ai_reply(content, language='English', custom_instructions='', image_path=None):
-    """Helper to generate pet care advice from Gemini multimodal models."""
-    system_instruction = (
-        f"You are Pawsense, a premium AI petcare expert. You must provide helpful, kind, and professional advice about pets. \n\n"
-        f"PLATFORM CAPABILITIES: PawSense HAS a built-in automated Veterinary Clinical PDF Generator and an AI Image Studio. "
-        f"NEVER say 'as an AI language model I cannot create, convert, or generate PDF files or images' because PawSense HAS these features built-in. "
-        f"If the user asks for a PDF report or asks to convert the advice into PDF, confirm that the PDF is being prepared and direct them to the PDF report link or header PDF button.\n\n"
-        f"CRITICAL: The user has selected {language}. You MUST respond exclusively in {language}. "
-        f"Do not use English if the language is Hindi or Kannada. Translate all technical terms into {language} where possible.\n\n"
+def generate_ai_reply(
+    content,
+    language='English',
+    custom_instructions='',
+    image_path=None,
+    detection_info=None,
+    intent_info=None,
+    context_text='',
+    enable_search=False,
+):
+    """Helper to generate multilingual pet care advice from Gemini multimodal models."""
+    target_lang = normalize_language_name(language, allow_auto=False)
+    clean_content = preprocess_text(content)
+    det_info = detection_info or detect_language(clean_content)
+    int_info = intent_info or analyze_intent_and_context(clean_content)
+
+    system_instruction = build_multilingual_system_instruction(
+        target_language=target_lang,
+        detection_info=det_info,
+        intent_info=int_info,
+        custom_instructions=custom_instructions,
+        context_text=context_text,
     )
-    if custom_instructions:
-        system_instruction += f"USER PREFERENCES: {custom_instructions}\n\n"
 
     active_key = get_gemini_api_key()
     if not active_key:
         return "To use the AI, please add a GOOGLE_API_KEY to your .env file."
 
-    prompt_parts = [system_instruction + content]
-    if image_path:
-        try:
-            import PIL.Image
-            img = PIL.Image.open(os.path.join(app.root_path, image_path))
-            prompt_parts.append(img)
-        except Exception:
-            pass
+    reply_text = _call_gemini_text(
+        system_instruction + clean_content,
+        image_path=image_path,
+        enable_search=enable_search,
+    )
+    if not reply_text:
+        return "I’m ready to help, but I didn’t receive a meaningful reply from the model."
 
-    model_candidates = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
-    response = None
-    last_err = None
-    for m_name in model_candidates:
-        try:
-            model = genai.GenerativeModel(m_name)
-            response = model.generate_content(prompt_parts)
-            break
-        except Exception as m_err:
-            last_err = m_err
-            err_str = str(m_err)
-            if "leaked" in err_str.lower() or "PERMISSION_DENIED" in err_str or "API_KEY_INVALID" in err_str:
-                raise m_err
-            continue
+    # Verify target script consistency; if AI drifted to English when non-English requested, translate via NMT
+    if target_lang != 'English' and _needs_script_enforcement(reply_text, target_lang):
+        tr = run_translation(reply_text, target_lang=target_lang, source_lang='Auto', protect_entities=True)
+        if not tr.get('fallback_used') and tr.get('translated_text'):
+            return tr['translated_text']
 
-    if response is not None:
-        return extract_model_response_text(response)
-    elif last_err:
-        raise last_err
-    return "I’m ready to help, but I didn’t receive a meaningful reply from the model."
+    return reply_text
 
 
 @app.route('/api/chat', methods=['POST'])
@@ -994,8 +1320,41 @@ def chat():
             except Exception:
                 image_captions_to_store = ['' for _ in saved_paths]
         
-    # Save user message (persist legacy single-image fields and new multi-image JSON)
-    user_msg = Message(session_id=chat_session.id, role='user', content=content, image_path=image_path, image_caption=image_caption)
+    # Fetch prior messages for semantic/context understanding before saving current turn
+    prior_messages = Message.query.filter_by(session_id=chat_session.id).order_by(Message.created_at.asc()).all()
+    context_text = build_context_window(prior_messages, max_turns=6)
+
+    # Full Multilingual NLP Pipeline: Preprocess -> Tokenize -> Detect -> Intent
+    current_user = _get_current_user()
+    selected_mode = resolve_user_language(request.form.get('language'), current_user)
+    custom_instructions = request.form.get('custom_instructions', '')
+
+    clean_content = preprocess_text(content)
+    token_info = tokenize_text(clean_content)
+    ai_lid_fn = (lambda p: _call_gemini_text(p, enable_search=False)) if get_gemini_api_key() else None
+    detection_info = detect_language(
+        clean_content,
+        use_ai_refiner=(selected_mode == 'Auto' and bool(ai_lid_fn)),
+        ai_callable=ai_lid_fn,
+    )
+    intent_info = analyze_intent_and_context(clean_content, recent_messages=prior_messages)
+
+    # Manual override wins; Auto Detect responds in the user's detected language
+    if selected_mode == 'Auto':
+        target_language = detection_info.get('language', 'English')
+    else:
+        target_language = selected_mode
+
+    # Save user message (persist legacy single-image fields, multi-image JSON, and language metadata)
+    user_msg = Message(
+        session_id=chat_session.id,
+        role='user',
+        content=content,
+        image_path=image_path,
+        image_caption=image_caption,
+        language=target_language,
+        detected_language=detection_info.get('language', 'English'),
+    )
     if saved_paths:
         try:
             user_msg.image_paths = json.dumps(saved_paths, ensure_ascii=False)
@@ -1010,9 +1369,20 @@ def chat():
 
     db.session.commit()
 
-    # Get language and instructions
-    language = request.form.get('language', 'English')
-    custom_instructions = request.form.get('custom_instructions', '')
+    language = target_language
+    nlp_metadata = {
+        'selected_mode': selected_mode,
+        'detected_language': detection_info.get('language', 'English'),
+        'detected_code': detection_info.get('code', 'en'),
+        'detection_confidence': detection_info.get('confidence', 0.0),
+        'detection_method': detection_info.get('method', ''),
+        'is_mixed': detection_info.get('is_mixed', False),
+        'is_romanized': detection_info.get('is_romanized', False),
+        'response_language': target_language,
+        'primary_intent': intent_info.get('primary_intent', 'general_care'),
+        'urgency': intent_info.get('urgency', 'low'),
+        'token_count': token_info.get('token_count', 0),
+    }
     
     # Check if this is an image generation request (via button, modal, or natural language intent)
     is_image_req = request.form.get('is_image_request', '').lower() in ('1', 'true', 'yes')
@@ -1060,7 +1430,9 @@ def chat():
             role='model',
             content=response_content,
             image_path=model_image_path,
-            image_caption=model_caption
+            image_caption=model_caption,
+            language=target_language,
+            detected_language=detection_info.get('language', 'English'),
         )
         db.session.add(model_msg)
         db.session.commit()
@@ -1071,6 +1443,8 @@ def chat():
                 'role': user_msg.role,
                 'content': user_msg.content,
                 'image_path': user_msg.image_path,
+                'language': user_msg.language,
+                'detected_language': user_msg.detected_language,
                 'created_at': user_msg.created_at.isoformat()
             },
             'model_message': {
@@ -1082,8 +1456,11 @@ def chat():
                 'image_path': model_image_path,
                 'thumb_path': model_thumb_path,
                 'image_caption': model_caption,
-                'is_generated_image': True
-            }
+                'is_generated_image': True,
+                'language': model_msg.language,
+                'detected_language': model_msg.detected_language,
+            },
+            'nlp_metadata': nlp_metadata,
         })
 
     # Check if this is a PDF generation/export request (via slash command or natural language intent)
@@ -1123,10 +1500,18 @@ def chat():
             f"💡 *Tip: You can also click the **PDF** button below any message bubble or the **PDF icon** in the top chat header to export an updated copy anytime.*"
         )
 
+        # Translate narrative around the protected PDF HTML card when user selected another language
+        if target_language != 'English':
+            tr_pdf = run_translation(response_content, target_lang=target_language, source_lang='English', protect_entities=True)
+            if not tr_pdf.get('fallback_used') and tr_pdf.get('translated_text'):
+                response_content = tr_pdf['translated_text']
+
         model_msg = Message(
             session_id=chat_session.id,
             role='model',
-            content=response_content
+            content=response_content,
+            language=target_language,
+            detected_language=detection_info.get('language', 'English'),
         )
         db.session.add(model_msg)
         db.session.commit()
@@ -1137,6 +1522,8 @@ def chat():
                 'role': user_msg.role,
                 'content': user_msg.content,
                 'image_path': user_msg.image_path,
+                'language': user_msg.language,
+                'detected_language': user_msg.detected_language,
                 'created_at': user_msg.created_at.isoformat()
             },
             'model_message': {
@@ -1148,30 +1535,24 @@ def chat():
                 'image_path': None,
                 'thumb_path': None,
                 'image_caption': None,
-                'pdf_url': pdf_url
-            }
+                'pdf_url': pdf_url,
+                'language': model_msg.language,
+                'detected_language': model_msg.detected_language,
+            },
+            'nlp_metadata': nlp_metadata,
         })
 
-    # System Instruction
-    system_instruction = (
-        f"You are Pawsense, a premium AI petcare expert. You must provide helpful, kind, and professional advice about pets. \n\n"
-        f"PLATFORM CAPABILITIES: PawSense HAS a built-in automated Veterinary Clinical PDF Generator and an AI Image Studio. "
-        f"NEVER say 'as an AI language model I cannot create, convert, or generate PDF files or images'. "
-        f"PawSense HAS these capabilities built right into the platform. If the user asks for a PDF, confirm that their PDF report is available.\n\n"
-        f"CRITICAL: The user has selected {language}. You MUST respond exclusively in {language}. "
-        f"Do not use English if the language is Hindi or Kannada. Translate all technical terms into {language} where possible.\n\n"
-    )
-    if custom_instructions:
-        system_instruction += f"USER PREFERENCES: {custom_instructions}\n\n"
-
-    # Generate response with Gemini
+    # Generate response with Gemini using full multilingual NLP context
     response_content = ""
     try:
         response_content = generate_ai_reply(
             content=content,
             language=language,
             custom_instructions=custom_instructions,
-            image_path=image_path
+            image_path=image_path,
+            detection_info=detection_info,
+            intent_info=intent_info,
+            context_text=context_text,
         )
     except Exception as e:
         print(f"Error generating response: {e}")
@@ -1187,8 +1568,14 @@ def chat():
             except Exception:
                 response_content = f"I'm sorry, I encountered an error: {str(e)}"
 
-    # Save model message
-    model_msg = Message(session_id=chat_session.id, role='model', content=response_content)
+    # Save model message with language metadata
+    model_msg = Message(
+        session_id=chat_session.id,
+        role='model',
+        content=response_content,
+        language=target_language,
+        detected_language=detection_info.get('language', 'English'),
+    )
     db.session.add(model_msg)
     db.session.commit()
 
@@ -1275,6 +1662,8 @@ def chat():
             'role': user_msg.role,
             'content': user_msg.content,
             'image_path': user_msg.image_path,
+            'language': user_msg.language,
+            'detected_language': user_msg.detected_language,
             'created_at': user_msg.created_at.isoformat()
         },
         'model_message': {
@@ -1284,8 +1673,11 @@ def chat():
             'created_at': model_msg.created_at.isoformat(),
             'image_data': model_image_data,
             'image_path': model_image_path,
-            'thumb_path': model_thumb_path
-        }
+            'thumb_path': model_thumb_path,
+            'language': model_msg.language,
+            'detected_language': model_msg.detected_language,
+        },
+        'nlp_metadata': nlp_metadata,
     })
 
 
@@ -1311,10 +1703,16 @@ def edit_message(message_id):
         return jsonify({'error': 'Message content cannot be empty'}), 400
 
     resubmit = bool(data.get('resubmit', False))
-    language = data.get('language') or 'English'
+    current_user = _get_current_user()
+    selected_mode = resolve_user_language(data.get('language'), current_user)
     custom_instructions = data.get('custom_instructions', '')
 
+    det = detect_language(new_content)
+    language = det['language'] if selected_mode == 'Auto' else selected_mode
+
     msg.content = new_content
+    msg.detected_language = det['language']
+    msg.language = language
     db.session.commit()
 
     model_data = None
@@ -1324,7 +1722,8 @@ def edit_message(message_id):
                 new_content,
                 language=language,
                 custom_instructions=custom_instructions,
-                image_path=msg.image_path
+                image_path=msg.image_path,
+                detection_info=det,
             )
         except Exception as e:
             new_reply = f"I'm sorry, I encountered an error: {str(e)}"
@@ -1338,9 +1737,17 @@ def edit_message(message_id):
 
         if model_msg:
             model_msg.content = new_reply
+            model_msg.language = language
+            model_msg.detected_language = det['language']
             db.session.commit()
         else:
-            model_msg = Message(session_id=msg.session_id, role='model', content=new_reply)
+            model_msg = Message(
+                session_id=msg.session_id,
+                role='model',
+                content=new_reply,
+                language=language,
+                detected_language=det['language'],
+            )
             db.session.add(model_msg)
             db.session.commit()
 
@@ -1348,6 +1755,8 @@ def edit_message(message_id):
             'id': model_msg.id,
             'role': 'model',
             'content': model_msg.content,
+            'language': model_msg.language,
+            'detected_language': model_msg.detected_language,
             'created_at': model_msg.created_at.isoformat()
         }
 
@@ -1372,7 +1781,10 @@ def api_generate_image():
     session_id = data.get('session_id')
     prompt = (data.get('prompt') or '').strip()
     style = data.get('style', 'photorealistic')
-    language = data.get('language', 'English')
+    current_user = _get_current_user()
+    selected_mode = resolve_user_language(data.get('language'), current_user)
+    det = detect_language(prompt)
+    language = det['language'] if selected_mode == 'Auto' else selected_mode
     custom_instructions = data.get('custom_instructions', '')
 
     if not prompt:
@@ -1773,7 +2185,18 @@ def scan():
     image_file.save(file_path)
     image_path = f"static/uploads/{unique_filename}"
 
+    current_user = _get_current_user()
+    selected_mode = resolve_user_language(request.form.get('language'), current_user)
+    user_note = (request.form.get('note') or request.form.get('content') or '').strip()
+    if selected_mode == 'Auto':
+        target_language = detect_language(user_note)['language'] if user_note else 'English'
+    else:
+        target_language = selected_mode
+    tgt_meta = get_language_meta(target_language)
+
     scan_text = "Image received."
+    scan_analysis = None
+    disclaimer_en = "These visual observations are assistive screening suggestions only and NOT a confirmed medical diagnosis. Please consult a licensed veterinarian."
     try:
         from PIL import Image
         img = Image.open(os.path.join(app.root_path, image_path))
@@ -1783,7 +2206,13 @@ def scan():
         active_key = get_gemini_api_key()
         if active_key:
             try:
-                # Instruct Gemini to analyze the image and return JSON only.
+                lang_instr = (
+                    f"Write all human-readable string values (observation label, description, recommended_action, tags, disclaimer) "
+                    f"in {target_language} ({tgt_meta['native_name']} script). Keep JSON keys strictly in English. "
+                    f"Preserve exact medication names, vaccine codes, and numerical values.\n"
+                    if target_language != 'English'
+                    else "Write all values in clear English.\n"
+                )
                 system_instruction = (
                     "You are Pawsense, an expert veterinary assistant. Analyze the attached pet image "
                     "and provide a structured JSON object with these fields:\n"
@@ -1792,6 +2221,9 @@ def scan():
                     "- recommended_action: short guidance (one sentence)\n"
                     "- confidence_overall: a number 0-1\n"
                     "- tags: array of short keywords\n"
+                    "- disclaimer: clear note that these visual observations are NOT a confirmed medical diagnosis\n"
+                    f"{lang_instr}"
+                    "Do NOT present observations as confirmed medical diagnoses. "
                     "Output ONLY valid JSON. If uncertain, make conservative suggestions and set lower confidence values."
                 )
 
@@ -1808,11 +2240,9 @@ def scan():
                         continue
 
                 # Attempt to parse JSON from the model output
-                scan_analysis = None
                 try:
                     scan_analysis = json.loads(scan_text)
                 except Exception:
-                    # Try to extract the first JSON object in the text
                     try:
                         start = scan_text.find('{')
                         end = scan_text.rfind('}')
@@ -1820,6 +2250,16 @@ def scan():
                             scan_analysis = json.loads(scan_text[start:end+1])
                     except Exception:
                         scan_analysis = None
+
+                # Ensure safety disclaimer is present in target language
+                if isinstance(scan_analysis, dict):
+                    if not scan_analysis.get('disclaimer'):
+                        if target_language != 'English':
+                            tr_disc = run_translation(disclaimer_en, target_language, source_lang='English')
+                            scan_analysis['disclaimer'] = tr_disc['translated_text']
+                        else:
+                            scan_analysis['disclaimer'] = disclaimer_en
+                    scan_analysis['language'] = target_language
             except Exception:
                 scan_analysis = None
     except Exception as e:
@@ -1831,13 +2271,25 @@ def scan():
     if lat and lon:
         hospitals = get_nearby_hospitals(lat, lon)
 
+    guidance_en = (
+        "Contact the nearest veterinary clinic immediately for an in-person exam. "
+        "Keep your pet calm, hydrated (if able to swallow safely), and avoid giving human medications."
+    )
+    guidance = guidance_en
+    if hospitals and target_language != 'English':
+        tr_g = run_translation(guidance_en, target_language, source_lang='English')
+        guidance = tr_g['translated_text']
+
     # Save a JSON report for this scan so clients can request PDF/JSON later
     report = {
         'title': f'PawSense Scan Report - {unique_filename}',
         'image_path': image_path,
+        'language': target_language,
         'scan_result': scan_text,
-        'scan_analysis': scan_analysis if 'scan_analysis' in locals() else None,
-        'nearby_hospitals': hospitals
+        'scan_analysis': scan_analysis,
+        'nearby_hospitals': hospitals,
+        'guidance': guidance,
+        'disclaimer': (scan_analysis.get('disclaimer') if isinstance(scan_analysis, dict) else disclaimer_en),
     }
     try:
         report_filename = f"{unique_filename}.json"
@@ -1849,9 +2301,12 @@ def scan():
 
     return jsonify({
         'scan_result': scan_text,
-        'scan_analysis': scan_analysis if 'scan_analysis' in locals() else None,
+        'scan_analysis': scan_analysis,
         'image_path': image_path,
-        'nearby_hospitals': hospitals
+        'nearby_hospitals': hospitals,
+        'language': target_language,
+        'guidance': guidance,
+        'disclaimer': report['disclaimer'],
     })
 
 
@@ -1889,10 +2344,45 @@ def api_nearby_vets():
         return jsonify({'error': 'Invalid coordinates'}), 400
 
     hospitals = get_nearby_hospitals(lat, lon)
+    current_user = _get_current_user()
+    req_lang = request.args.get('language') or (request.get_json(silent=True) or {}).get('language') or request.form.get('language')
+    selected_mode = resolve_user_language(req_lang, current_user)
+    target_language = 'English' if selected_mode == 'Auto' else selected_mode
+
+    # Hospital names, addresses, phone numbers, and Google Maps URLs are preserved EXACTLY.
+    # Only guidance and emergency instructions are translated into the selected language.
+    base_heading = "Nearest Veterinary Hospitals"
+    base_emergency = (
+        "Emergency Instructions: Call the clinic ahead before traveling, keep your pet warm and calm, "
+        "do NOT administer human painkillers, and seek immediate care for bleeding, seizures, poisoning, or breathing difficulty."
+    )
+    base_found = (
+        f"Found {len(hospitals)} nearby veterinary clinic(s). Hospital names, addresses, phone numbers, "
+        "and Google Maps links are preserved verbatim for accurate navigation."
+        if hospitals
+        else "No clinics were found automatically nearby. Use the Google Maps link below to search manually."
+    )
+
+    heading = base_heading
+    emergency_instructions = base_emergency
+    guidance = base_found
+
+    if target_language != 'English':
+        tr_h = run_translation(base_heading, target_language, source_lang='English')
+        tr_e = run_translation(base_emergency, target_language, source_lang='English')
+        tr_g = run_translation(base_found, target_language, source_lang='English')
+        heading = tr_h['translated_text']
+        emergency_instructions = tr_e['translated_text']
+        guidance = tr_g['translated_text']
+
     return jsonify({
         'nearby_hospitals': hospitals,
         'lat': lat,
         'lon': lon,
+        'language': target_language,
+        'heading': heading,
+        'guidance': guidance,
+        'emergency_instructions': emergency_instructions,
         'maps_search_url': f"https://www.google.com/maps/search/veterinary+hospital/@{lat},{lon},14z"
     })
 

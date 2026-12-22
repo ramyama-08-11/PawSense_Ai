@@ -32,6 +32,68 @@ document.addEventListener('DOMContentLoaded', () => {
     let selectedFileCaptions = []; // per-image captions
     const inputWrapper = document.getElementById('input-wrapper');
 
+    // =====================================================================
+    // MULTILINGUAL NLP REGISTRY & PREFERENCE PERSISTENCE
+    // =====================================================================
+    const DEFAULT_LANGUAGES = [
+        { key: 'English', code: 'en', name: 'English', native_name: 'English', display_label: 'English', speech_code: 'en-IN', tts_terms: ['english', 'en-in', 'en-us'], stop_reading: 'Stop reading' },
+        { key: 'Kannada', code: 'kn', name: 'Kannada', native_name: 'ಕನ್ನಡ', display_label: 'Kannada (ಕನ್ನಡ)', speech_code: 'kn-IN', tts_terms: ['kannada', 'kn-in', 'kn', 'ಕನ್ನಡ'], stop_reading: 'ಓದುವುದನ್ನು ನಿಲ್ಲಿಸಿ' },
+        { key: 'Hindi', code: 'hi', name: 'Hindi', native_name: 'हिन्दी', display_label: 'Hindi (हिन्दी)', speech_code: 'hi-IN', tts_terms: ['hindi', 'hi-in', 'hi', 'हिन्दी', 'हिंदी'], stop_reading: 'पढ़ना बंद करें' },
+        { key: 'Tamil', code: 'ta', name: 'Tamil', native_name: 'தமிழ்', display_label: 'Tamil (தமிழ்)', speech_code: 'ta-IN', tts_terms: ['tamil', 'ta-in', 'ta', 'தமிழ்'], stop_reading: 'வாசிப்பதை நிறுத்து' },
+        { key: 'Telugu', code: 'te', name: 'Telugu', native_name: 'తెలుగు', display_label: 'Telugu (తెలుగు)', speech_code: 'te-IN', tts_terms: ['telugu', 'te-in', 'te', 'తెలుగు'], stop_reading: 'చదవడం ఆపివేయి' },
+        { key: 'Malayalam', code: 'ml', name: 'Malayalam', native_name: 'മലയാളം', display_label: 'Malayalam (മലയാളം)', speech_code: 'ml-IN', tts_terms: ['malayalam', 'ml-in', 'ml', 'മലയാളം'], stop_reading: 'വായന നിർത്തുക' },
+        { key: 'Marathi', code: 'mr', name: 'Marathi', native_name: 'मराठी', display_label: 'Marathi (मराठी)', speech_code: 'mr-IN', tts_terms: ['marathi', 'mr-in', 'mr', 'मराठी'], stop_reading: 'वाचणे थांबवा' },
+    ];
+    const AVAILABLE_LANGUAGES = (Array.isArray(window.SUPPORTED_LANGUAGES) && window.SUPPORTED_LANGUAGES.length)
+        ? window.SUPPORTED_LANGUAGES
+        : DEFAULT_LANGUAGES;
+
+    function getLangMeta(langKey) {
+        if (!langKey) return AVAILABLE_LANGUAGES[0];
+        const lower = String(langKey).toLowerCase();
+        return AVAILABLE_LANGUAGES.find(l => l.key.toLowerCase() === lower || l.code.toLowerCase() === lower) || AVAILABLE_LANGUAGES[0];
+    }
+
+    const langSelectEl = document.getElementById('language-select');
+    function getSelectedLanguage() {
+        if (langSelectEl && langSelectEl.value) return langSelectEl.value;
+        return localStorage.getItem('preferred_language') || window.USER_PREFERRED_LANGUAGE || 'Auto';
+    }
+
+    if (langSelectEl) {
+        const dbPref = window.USER_PREFERRED_LANGUAGE;
+        const storedPref = localStorage.getItem('preferred_language');
+        const initialPref = dbPref || storedPref || 'Auto';
+        if ([...langSelectEl.options].some(o => o.value === initialPref)) {
+            langSelectEl.value = initialPref;
+            localStorage.setItem('preferred_language', initialPref);
+        }
+
+        // Persist changes to both localStorage and backend database
+        langSelectEl.addEventListener('change', async () => {
+            const newLang = langSelectEl.value;
+            localStorage.setItem('preferred_language', newLang);
+            window.USER_PREFERRED_LANGUAGE = newLang;
+            try {
+                await fetch('/api/user/language', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'same-origin',
+                    body: JSON.stringify({ language: newLang }),
+                });
+            } catch (err) {
+                console.warn('Could not persist language preference to server:', err);
+            }
+        });
+    }
+
+    // Close open translate popovers when clicking outside
+    document.addEventListener('click', (ev) => {
+        if (!ev.target.closest || !ev.target.closest('.translate-wrap')) {
+            document.querySelectorAll('.translate-menu').forEach(m => m.remove());
+        }
+    });
+
 
 
     // =====================================================================
@@ -478,7 +540,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 `;
             } else {
                 messages.forEach(msg => {
-                    appendMessage(msg.role, msg.content, msg.image_path, msg.image_caption, false, msg.id);
+                    appendMessage(msg.role, msg.content, msg.image_path, msg.image_caption, false, msg.id, {
+                        language: msg.language,
+                        detected_language: msg.detected_language
+                    });
                 });
                 scrollToBottom();
             }
@@ -534,9 +599,11 @@ document.addEventListener('DOMContentLoaded', () => {
         formData.append('session_id', currentSessionId);
         formData.append('content', content);
         
-        const langSelect = document.getElementById('language-select');
-        if (langSelect) {
-            formData.append('language', langSelect.value);
+        const selectedLang = getSelectedLanguage();
+        formData.append('language', selectedLang);
+        const customInstructions = localStorage.getItem('custom_instructions') || '';
+        if (customInstructions) {
+            formData.append('custom_instructions', customInstructions);
         }
         
         if (selectedFiles && selectedFiles.length) {
@@ -611,12 +678,27 @@ document.addEventListener('DOMContentLoaded', () => {
             } else {
                 if (data.user_message && data.user_message.id && userMsgDiv) {
                     userMsgDiv.dataset.messageId = data.user_message.id;
+                    if (data.nlp_metadata && data.nlp_metadata.detected_language && data.nlp_metadata.detected_language !== 'English') {
+                        const det = data.nlp_metadata;
+                        const label = det.is_romanized ? `${det.detected_language} (Romanized)` : (det.is_mixed ? `${det.detected_language} (Mixed)` : det.detected_language);
+                        const mc = userMsgDiv.querySelector('.message-content');
+                        if (mc && !mc.querySelector('.lang-detected-pill')) {
+                            const pill = document.createElement('div');
+                            pill.className = 'lang-detected-pill';
+                            pill.innerHTML = `<i class="fas fa-language"></i> ${escapeHtml(label)}`;
+                            mc.insertBefore(pill, mc.firstChild);
+                        }
+                    }
                 }
                 if (data.model_message) {
                     const displaySrc = data.model_message.thumb_path || data.model_message.image_path || data.model_message.image_data || null;
                     const fullSrc = data.model_message.image_path || data.model_message.image_data || null;
                     const modelCaption = data.model_message.image_caption || null;
-                    appendMessage('model', data.model_message.content, { display: displaySrc, full: fullSrc }, modelCaption, true, data.model_message.id);
+                    appendMessage('model', data.model_message.content, { display: displaySrc, full: fullSrc }, modelCaption, true, data.model_message.id, {
+                        language: data.model_message.language,
+                        detected_language: data.model_message.detected_language,
+                        nlp_metadata: data.nlp_metadata || null
+                    });
                 } else if (data.model_text) {
                     appendMessage('model', data.model_text);
                 } else if (data.structured && data.model_text) {
@@ -650,7 +732,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return val.startsWith('/') ? val : '/' + val;
     }
 
-    function appendMessage(role, content, imagePathOrDataUrl = null, caption = null, shouldStream = false, messageId = null) {
+    function appendMessage(role, content, imagePathOrDataUrl = null, caption = null, shouldStream = false, messageId = null, langMeta = null) {
         const msgDiv = document.createElement('div');
         msgDiv.className = `message ${role}`;
         msgDiv.dataset.role = role;
@@ -658,6 +740,11 @@ document.addEventListener('DOMContentLoaded', () => {
             msgDiv.dataset.messageId = messageId;
         }
         msgDiv.dataset.rawContent = content || '';
+        msgDiv.dataset.activeContent = content || '';
+        msgDiv.dataset.activeLanguage = (langMeta && langMeta.language) ? langMeta.language : '';
+        if (langMeta && langMeta.detected_language) {
+            msgDiv.dataset.detectedLanguage = langMeta.detected_language;
+        }
         
         const icon = role === 'user' ? 'fa-user' : 'fa-paw';
         
@@ -713,16 +800,29 @@ document.addEventListener('DOMContentLoaded', () => {
         ` : `
             <div class="message-actions">
                 <button type="button" class="tts-btn" title="Read Aloud"><i class="fas fa-volume-up"></i></button>
+                <span class="translate-wrap">
+                    <button type="button" class="msg-action-btn translate-msg-btn" title="Translate this response"><i class="fas fa-language"></i> Translate</button>
+                </span>
                 <button type="button" class="msg-action-btn pdf-msg-btn" title="Export as PDF Report"><i class="fas fa-file-pdf"></i> PDF</button>
                 <button type="button" class="msg-action-btn copy-msg-btn" title="Copy text"><i class="fas fa-copy"></i></button>
             </div>
         `;
 
+        let detectedPillHtml = '';
+        if (langMeta && langMeta.detected_language && langMeta.detected_language !== 'English' && role === 'user') {
+            detectedPillHtml = `<div class="lang-detected-pill"><i class="fas fa-language"></i> ${escapeHtml(langMeta.detected_language)}</div>`;
+        } else if (role === 'model' && langMeta && langMeta.language && langMeta.language !== 'English') {
+            const mInfo = getLangMeta(langMeta.language);
+            detectedPillHtml = `<div class="lang-detected-pill"><i class="fas fa-globe"></i> ${escapeHtml(mInfo.native_name)}</div>`;
+        }
+
         msgDiv.innerHTML = `
             <div class="avatar"><i class="fas ${icon}"></i></div>
             <div class="message-content">
+                ${detectedPillHtml}
                 ${imageHtml}
                 <div class="msg-text-container"></div>
+                <div class="translation-slot"></div>
                 ${actionsHtml}
             </div>
         `;
@@ -790,9 +890,131 @@ document.addEventListener('DOMContentLoaded', () => {
             textContainer.innerHTML = formattedContent;
         }
 
-        // Add Text-to-Speech logic for model messages
+        // Add Text-to-Speech & Translate logic for model messages
         if (role === 'model') {
-            
+            const translationSlot = msgDiv.querySelector('.translation-slot');
+            const translateWrap = msgDiv.querySelector('.translate-wrap');
+            const translateBtn = msgDiv.querySelector('.translate-msg-btn');
+
+            if (translateBtn && translateWrap && translationSlot) {
+                const translationCacheLocal = {};
+
+                const renderTranslatedView = (targetLang, payload) => {
+                    const meta = getLangMeta(targetLang);
+                    const isFallback = !!payload.fallback_used;
+                    const translatedText = payload.translated_text || msgDiv.dataset.rawContent || '';
+
+                    // Show translated content without regenerating AI response
+                    if (!isFallback) {
+                        textContainer.innerHTML = marked.parse(translatedText);
+                        msgDiv.dataset.activeContent = translatedText;
+                        msgDiv.dataset.activeLanguage = targetLang;
+                        translateBtn.classList.add('active');
+                    }
+
+                    const warnHtml = payload.warning
+                        ? `<div class="translation-warning"><i class="fas fa-exclamation-triangle"></i><span>${escapeHtml(payload.warning)}</span></div>`
+                        : '';
+                    const cacheBadge = payload.cached
+                        ? `<span class="translation-cache-tag"><i class="fas fa-bolt"></i> Cached</span>`
+                        : '';
+
+                    translationSlot.innerHTML = `
+                        ${!isFallback ? `
+                        <div class="translation-meta-bar">
+                            <span class="translation-badge"><i class="fas fa-check-circle"></i> Translated to ${escapeHtml(meta.display_label)}</span>
+                            ${cacheBadge}
+                            <button type="button" class="show-original-btn"><i class="fas fa-undo"></i> Show Original</button>
+                        </div>` : ''}
+                        ${warnHtml}
+                    `;
+
+                    const origBtn = translationSlot.querySelector('.show-original-btn');
+                    if (origBtn) {
+                        origBtn.addEventListener('click', () => {
+                            const orig = msgDiv.dataset.rawContent || '';
+                            textContainer.innerHTML = marked.parse(orig);
+                            msgDiv.dataset.activeContent = orig;
+                            msgDiv.dataset.activeLanguage = (langMeta && langMeta.language) ? langMeta.language : '';
+                            translateBtn.classList.remove('active');
+                            translationSlot.innerHTML = '';
+                            if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+                        });
+                    }
+                    scrollToBottom();
+                };
+
+                const runMsgTranslate = async (targetLang) => {
+                    const existingMenu = translateWrap.querySelector('.translate-menu');
+                    if (existingMenu) existingMenu.remove();
+
+                    if (translationCacheLocal[targetLang]) {
+                        renderTranslatedView(targetLang, { ...translationCacheLocal[targetLang], cached: true });
+                        return;
+                    }
+
+                    const meta = getLangMeta(targetLang);
+                    translationSlot.innerHTML = `<div class="translation-loading"><i class="fas fa-spinner fa-spin"></i> Translating to ${escapeHtml(meta.display_label)}…</div>`;
+                    scrollToBottom();
+
+                    try {
+                        const mid = msgDiv.dataset.messageId || messageId;
+                        const body = {
+                            target_language: targetLang,
+                            text: msgDiv.dataset.rawContent || ''
+                        };
+                        if (mid) body.message_id = mid;
+
+                        const resp = await fetch('/api/translate', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            credentials: 'same-origin',
+                            body: JSON.stringify(body),
+                        });
+
+                        if (resp.status === 401) {
+                            window.location.href = '/login';
+                            return;
+                        }
+                        if (!resp.ok) {
+                            const errJson = await resp.json().catch(() => ({}));
+                            throw new Error(errJson.error || `HTTP ${resp.status}`);
+                        }
+                        const data = await resp.json();
+                        if (!data.fallback_used) {
+                            translationCacheLocal[targetLang] = data;
+                        }
+                        renderTranslatedView(targetLang, data);
+                    } catch (err) {
+                        console.error('Translation failed:', err);
+                        translationSlot.innerHTML = `<div class="translation-warning"><i class="fas fa-exclamation-triangle"></i><span>Translation failed (${escapeHtml(err.message || 'network error')}). Showing the original response.</span></div>`;
+                    }
+                };
+
+                translateBtn.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    const openExisting = translateWrap.querySelector('.translate-menu');
+                    document.querySelectorAll('.translate-menu').forEach(m => m.remove());
+                    if (openExisting) return;
+
+                    const menu = document.createElement('div');
+                    menu.className = 'translate-menu';
+                    menu.innerHTML = `<div class="translate-menu-header"><i class="fas fa-globe"></i> Translate to</div>`;
+                    AVAILABLE_LANGUAGES.forEach(lang => {
+                        const opt = document.createElement('button');
+                        opt.type = 'button';
+                        opt.className = 'translate-lang-option';
+                        opt.innerHTML = `<span>${escapeHtml(lang.name)}</span><small>${escapeHtml(lang.native_name)}</small>`;
+                        opt.addEventListener('click', (clickEv) => {
+                            clickEv.stopPropagation();
+                            runMsgTranslate(lang.key);
+                        });
+                        menu.appendChild(opt);
+                    });
+                    translateWrap.appendChild(menu);
+                });
+            }
+
             const ttsBtn = msgDiv.querySelector('.tts-btn');
             if (ttsBtn) {
                 ttsBtn.addEventListener('click', () => {
@@ -802,18 +1024,15 @@ document.addEventListener('DOMContentLoaded', () => {
                         ttsBtn.innerHTML = '<i class="fas fa-volume-up"></i>';
                     } else {
                         window.speechSynthesis.cancel(); // Stop any current speech
-                        
-                        const langSelect = document.getElementById('language-select');
-                        const selectedLang = langSelect ? langSelect.value : 'English';
-                        const langCodes = { 
-                            'English': 'en-US', 'Spanish': 'es-ES', 'French': 'fr-FR', 
-                            'Hindi': 'hi-IN', 'Kannada': 'kn-IN', 'Telugu': 'te-IN',
-                            'Tamil': 'ta-IN', 'Malayalam': 'ml-IN', 'Bengali': 'bn-IN',
-                            'Mandarin': 'zh-CN', 'Japanese': 'ja-JP', 'German': 'de-DE' 
-                        };
-                        const targetLang = langCodes[selectedLang] || 'en-US';
 
-                        const visibleText = (textContainer && textContainer.textContent) ? textContainer.textContent : content;
+                        const activeLangKey = msgDiv.dataset.activeLanguage || getSelectedLanguage();
+                        const resolvedKey = (activeLangKey === 'Auto' || !activeLangKey)
+                            ? (msgDiv.dataset.detectedLanguage || 'English')
+                            : activeLangKey;
+                        const langMetaObj = getLangMeta(resolvedKey);
+                        const targetLang = langMetaObj.speech_code || 'en-IN';
+
+                        const visibleText = (textContainer && textContainer.textContent) ? textContainer.textContent : (msgDiv.dataset.activeContent || content);
                         const spokenText = visibleText
                             .replace(/\u00a0/g, ' ')
                             .replace(/\s+/g, ' ')
@@ -828,45 +1047,26 @@ document.addEventListener('DOMContentLoaded', () => {
                             utterance.rate = parseFloat(speedSlider.value);
                         }
                         
-                        // Find the best voice for the selected language
+                        // Find the best voice for the selected language across all 7 languages
                         const voices = window.speechSynthesis.getVoices();
-                        let voice = voices.find(v => v.lang === targetLang || v.lang.replace('_', '-').startsWith(targetLang.split('-')[0]));
-                        
-                        // More aggressive search by language name or code if matching fails
-                        if (!voice) {
-                            const searchTerms = {
-                                'kn-IN': ['kannada', 'kn', 'ಕನ್ನಡ'],
-                                'hi-IN': ['hindi', 'hi', 'हिन्दी'],
-                                'te-IN': ['telugu', 'te', 'తెలుగు'],
-                                'ta-IN': ['tamil', 'ta', 'தமிழ்'],
-                                'ml-IN': ['malayalam', 'ml', 'മലയാളം'],
-                                'bn-IN': ['bengali', 'bn', 'বাংলা']
-                            };
-                            const terms = searchTerms[targetLang];
-                            if (terms) {
-                                voice = voices.find(v => {
-                                    const name = v.name.toLowerCase();
-                                    const vlang = v.lang.toLowerCase();
-                                    return terms.some(t => name.includes(t) || vlang.includes(t));
-                                });
-                            }
+                        const langPrefix = targetLang.split('-')[0];
+                        let voice = voices.find(v => v.lang === targetLang || v.lang.replace('_', '-').startsWith(langPrefix));
+                        if (!voice && Array.isArray(langMetaObj.tts_terms)) {
+                            voice = voices.find(v => {
+                                const name = v.name.toLowerCase();
+                                const vlang = v.lang.toLowerCase();
+                                return langMetaObj.tts_terms.some(t => name.includes(t) || vlang.includes(t));
+                            });
                         }
                         
                         if (voice) {
                             utterance.voice = voice;
                             console.log('Selected voice:', voice.name);
-                        } else if (targetLang !== 'en-US') {
+                        } else if (langPrefix !== 'en') {
                             console.warn(`No native voice found for ${targetLang}. Browser will attempt default matching.`);
                         }
 
-                        const stopTranslations = {
-                            'kn-IN': 'ಓದುವುದನ್ನು ನಿಲ್ಲಿಸಿ', 'hi-IN': 'पढ़ना बंद करें',
-                            'te-IN': 'చదవడం ఆపివేయి', 'ta-IN': 'வாசிப்பதை நிறுத்து',
-                            'ml-IN': 'വാಯന ನಿർത്തുക', 'bn-IN': 'পড়া বন্ধ করুন',
-                            'es-ES': 'Dejar de leer', 'fr-FR': 'Arrêter la lecture',
-                            'zh-CN': '停止朗读', 'ja-JP': '読み上げを停止', 'de-DE': 'Lesen stoppen'
-                        };
-                        const stopText = stopTranslations[targetLang] || 'Stop reading';
+                        const stopText = langMetaObj.stop_reading || 'Stop reading';
 
                         window.speechSynthesis.speak(utterance);
                         ttsBtn.classList.add('speaking');
@@ -946,7 +1146,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...';
 
                     try {
-                        const langSelect = document.getElementById('language-select');
                         const customInstructions = localStorage.getItem('custom_instructions') || '';
 
                         const response = await fetch(`/api/messages/${msgId}`, {
@@ -955,7 +1154,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             body: JSON.stringify({
                                 content: newText,
                                 resubmit: resubmit,
-                                language: langSelect ? langSelect.value : 'English',
+                                language: getSelectedLanguage(),
                                 custom_instructions: customInstructions
                             }),
                             credentials: 'same-origin'
@@ -1005,11 +1204,11 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
 
-        // Add Copy logic
+        // Add Copy logic (copies currently displayed translated OR original text)
         const copyBtn = msgDiv.querySelector('.copy-msg-btn');
         if (copyBtn) {
             copyBtn.addEventListener('click', async () => {
-                const textToCopy = msgDiv.dataset.rawContent || (msgDiv.querySelector('.msg-text-container') ? msgDiv.querySelector('.msg-text-container').innerText : '');
+                const textToCopy = msgDiv.dataset.activeContent || msgDiv.dataset.rawContent || (msgDiv.querySelector('.msg-text-container') ? msgDiv.querySelector('.msg-text-container').innerText : '');
                 try {
                     await navigator.clipboard.writeText(textToCopy);
                     const originalHtml = copyBtn.innerHTML;
@@ -1148,21 +1347,94 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         function getSpeechLang() {
-            const langSel = document.getElementById('language-select');
-            const val = langSel ? langSel.value : 'English';
-            if (val === 'Hindi') return 'hi-IN';
-            if (val === 'Kannada') return 'kn-IN';
-            return 'en-US';
+            const val = getSelectedLanguage();
+            if (!val || val === 'Auto') return navigator.language || 'en-IN';
+            const meta = getLangMeta(val);
+            return meta.speech_code || 'en-IN';
+        }
+
+        const canMediaRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+
+        async function runMediaRecorderFallback() {
+            try {
+                audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+                    ? 'audio/webm;codecs=opus'
+                    : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4');
+                mediaRecorder = new MediaRecorder(audioStream, mimeType ? { mimeType } : undefined);
+                audioChunks = [];
+
+                mediaRecorder.ondataavailable = (event) => {
+                    if (event.data && event.data.size > 0) audioChunks.push(event.data);
+                };
+
+                mediaRecorder.onstop = async () => {
+                    const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+                    if (audioStream) {
+                        audioStream.getTracks().forEach(track => track.stop());
+                        audioStream = null;
+                    }
+                    setVoiceState(false);
+                    try {
+                        const formData = new FormData();
+                        const audioFile = new File([blob], `voice-${Date.now()}.webm`, { type: blob.type || 'audio/webm' });
+                        formData.append('audio', audioFile);
+                        formData.append('language', getSelectedLanguage());
+
+                        messageInput.placeholder = 'Transcribing & detecting language…';
+                        const response = await fetch('/api/transcribe', {
+                            method: 'POST',
+                            body: formData,
+                            credentials: 'same-origin'
+                        });
+
+                        if (!response.ok) {
+                            let details = '';
+                            try { details = await response.text(); } catch (err) {}
+                            throw new Error(details || 'Audio transcription failed');
+                        }
+
+                        const data = await response.json();
+                        if (!data.transcript) {
+                            throw new Error('No transcript returned');
+                        }
+
+                        messageInput.value = data.transcript;
+                        messageInput.dispatchEvent(new Event('input', { bubbles: true }));
+                        messageInput.placeholder = 'Ask anything about your pet…';
+                        if (sendBtn) sendBtn.disabled = false;
+                    } catch (error) {
+                        console.error('Voice transcription error:', error);
+                        alert('Voice transcription failed. Please speak clearly or type your message.');
+                        messageInput.placeholder = 'Ask anything about your pet…';
+                    }
+                };
+
+                setVoiceState(true);
+                mediaRecorder.start();
+            } catch (error) {
+                console.error('Mic access error:', error);
+                alert('Microphone permission is required. Please allow it in your browser settings.');
+            }
         }
 
         if (SpeechRecognition) {
-            // ── BROWSER NATIVE SPEECH RECOGNITION (Chrome, Edge, Safari, Android, iOS) ──
+            // ── BROWSER NATIVE SPEECH RECOGNITION (supports all 7 languages via BCP-47) ──
+            // When language is 'Auto' and MediaRecorder is available, use Gemini multimodal STT for true spoken-language auto-detection
             voiceBtn.addEventListener('click', () => {
                 if (isRecording) {
                     if (recognition) {
                         try { recognition.stop(); } catch (e) {}
                     }
+                    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+                        mediaRecorder.stop();
+                    }
                     setVoiceState(false);
+                    return;
+                }
+
+                if (getSelectedLanguage() === 'Auto' && canMediaRecord) {
+                    runMediaRecorderFallback();
                     return;
                 }
 
@@ -1226,8 +1498,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const formData = new FormData();
                 const audioFile = new File([blob], `voice-${Date.now()}.webm`, { type: blob.type || 'audio/webm' });
                 formData.append('audio', audioFile);
+                formData.append('language', getSelectedLanguage());
 
-                messageInput.placeholder = 'Transcribing…';
+                messageInput.placeholder = 'Transcribing & detecting language…';
                 const response = await fetch('/api/transcribe', {
                     method: 'POST',
                     body: formData,
@@ -1677,8 +1950,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const sendScan = async (lat, lon) => {
                 try {
                     const formData = new FormData();
-                    // use the first selected image for scan
+                    // use the first selected image for scan + current language preference
                     formData.append('image', selectedFiles[0]);
+                    formData.append('language', getSelectedLanguage());
+                    if (messageInput && messageInput.value.trim()) {
+                        formData.append('note', messageInput.value.trim());
+                    }
                     if (lat && lon) {
                         formData.append('lat', lat);
                         formData.append('lon', lon);
@@ -1716,7 +1993,10 @@ document.addEventListener('DOMContentLoaded', () => {
                                     html += `<div class="sa-action"><strong>Recommended:</strong> ${sa.recommended_action}</div>`;
                                 }
                                 if (sa.tags && sa.tags.length) {
-                                    html += `<div class="sa-tags">${sa.tags.map(t => `<span class="tag">${t}</span>`).join(' ')}</div>`;
+                                    html += `<div class="sa-tags">${sa.tags.map(t => `<span class="tag">${escapeHtml(t)}</span>`).join(' ')}</div>`;
+                                }
+                                if (sa.disclaimer || data.disclaimer) {
+                                    html += `<div class="sa-disclaimer"><i class="fas fa-info-circle"></i> ${escapeHtml(sa.disclaimer || data.disclaimer)}</div>`;
                                 }
                                 // actions: download JSON, copy summary
                                 html += `<div class="sa-actions"><button class="btn-primary small" data-action="download-json">Download report</button><button class="btn-outline" data-action="copy-summary">Copy summary</button><button class="btn-outline" data-action="share-report">Share</button></div>`;
@@ -1759,9 +2039,12 @@ document.addEventListener('DOMContentLoaded', () => {
                             }
                         }
 
-                        // If hospitals found, display them using rich locator cards
+                        // If hospitals found, display them using rich locator cards with multilingual guidance
                         if (data.nearby_hospitals && data.nearby_hospitals.length) {
-                            const hospitalsHtml = renderNearbyVetsHtml(data.nearby_hospitals, data.maps_search_url);
+                            const hospitalsHtml = renderNearbyVetsHtml(data.nearby_hospitals, data.maps_search_url, {
+                                guidance: data.guidance,
+                                emergency_instructions: data.emergency_instructions
+                            });
                             appendRawMessage('model', hospitalsHtml);
                         } else {
                             appendMessage('model', 'No nearby veterinary clinics found for your location.');
@@ -2525,13 +2808,23 @@ document.addEventListener('DOMContentLoaded', () => {
         return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
     }
 
-    function renderNearbyVetsHtml(hospitals, mapsSearchUrl) {
+    function renderNearbyVetsHtml(hospitals, mapsSearchUrl, meta = null) {
+        const headingText = (meta && meta.heading) ? escapeHtml(meta.heading) : 'Nearest Veterinary Hospitals';
+        const guidanceHtml = (meta && meta.guidance)
+            ? `<div class="nv-guidance-text">${escapeHtml(meta.guidance)}</div>`
+            : `<div class="nv-subtitle">Found ${hospitals ? hospitals.length : 0} clinic${(hospitals && hospitals.length > 1) ? 's' : ''} near your location</div>`;
+        const emergencyHtml = (meta && meta.emergency_instructions)
+            ? `<div class="nv-emergency-box"><i class="fas fa-exclamation-triangle"></i><span>${escapeHtml(meta.emergency_instructions)}</span></div>`
+            : '';
+
         if (!hospitals || !hospitals.length) {
             return `
                 <div class="nearby-vets-container empty">
                     <div class="nearby-vets-header">
-                        <div class="nv-title"><i class="fas fa-hospital-alt"></i> Veterinary Hospital Locator</div>
+                        <div class="nv-title"><i class="fas fa-hospital-alt"></i> ${headingText}</div>
+                        ${guidanceHtml}
                     </div>
+                    ${emergencyHtml}
                     <div style="margin-top:10px;">
                         <a href="${mapsSearchUrl || 'https://www.google.com/maps/search/veterinary+hospital/'}" target="_blank" class="btn-primary small" style="display:inline-flex; align-items:center; gap:6px;">
                             <i class="fab fa-google"></i> Open Google Maps Search
@@ -2576,12 +2869,13 @@ document.addEventListener('DOMContentLoaded', () => {
         return `
             <div class="nearby-vets-container">
                 <div class="nearby-vets-header">
-                    <div class="nv-title"><i class="fas fa-hospital-alt"></i> Nearest Veterinary Hospitals</div>
-                    <div class="nv-subtitle">Found ${hospitals.length} clinic${hospitals.length > 1 ? 's' : ''} near your location</div>
+                    <div class="nv-title"><i class="fas fa-hospital-alt"></i> ${headingText}</div>
+                    ${guidanceHtml}
                 </div>
                 <div class="nearby-vets-list">
                     ${cardsHtml}
                 </div>
+                ${emergencyHtml}
                 <div class="nearby-vets-footer">
                     <button type="button" class="btn-primary small open-all-map-modal-btn">
                         <i class="fas fa-map-marked-alt"></i> View on Interactive Map
@@ -2618,10 +2912,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const fetchClinics = async (lat, lon) => {
             try {
-                let url = '/api/nearby-vets';
+                const params = new URLSearchParams();
                 if (lat != null && lon != null) {
-                    url += `?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`;
+                    params.set('lat', String(lat));
+                    params.set('lon', String(lon));
                 }
+                params.set('language', getSelectedLanguage());
+                const url = `/api/nearby-vets?${params.toString()}`;
                 const resp = await fetch(url);
                 removeLoading();
 
@@ -2636,7 +2933,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 const hospitals = data.nearby_hospitals || [];
-                const html = renderNearbyVetsHtml(hospitals, data.maps_search_url);
+                const html = renderNearbyVetsHtml(hospitals, data.maps_search_url, {
+                    heading: data.heading,
+                    guidance: data.guidance,
+                    emergency_instructions: data.emergency_instructions
+                });
                 appendRawMessage('model', html);
 
                 // Auto-open map modal if hospitals found
