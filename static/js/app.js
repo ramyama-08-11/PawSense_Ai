@@ -574,12 +574,15 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!content && !(selectedFiles && selectedFiles.length)) return;
 
         // Route natural language queries about finding nearest vets directly to the locator
-        const isVetLocatorIntent = /(find|show|search|nearest|nearby|local|emergency)\s+(vet|veterinar|hospital|clinic)/i.test(content) ||
-                                  /(vet|veterinar|hospital|clinic)\s+(near|close|around|location)/i.test(content);
-        if (isVetLocatorIntent && !(selectedFiles && selectedFiles.length)) {
+        // Covers English, Kannada, Hindi, Tamil, Telugu, Malayalam, Marathi + romanized phrasing
+        const vetQueryInfo = detectVetSearchIntentClient(content);
+        if (vetQueryInfo.matched && !(selectedFiles && selectedFiles.length)) {
             messageInput.value = '';
             messageInput.style.height = 'auto';
-            findNearbyVets();
+            findNearbyVets({
+                userPromptText: content,
+                manualLocation: vetQueryInfo.locationQuery || null
+            });
             return;
         }
 
@@ -675,6 +678,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (data.error) {
                 appendMessage('model', `Error: ${data.error}`);
+            } else if (data.action === 'find_nearby_vets') {
+                if (data.user_message && data.user_message.id && userMsgDiv) {
+                    userMsgDiv.dataset.messageId = data.user_message.id;
+                }
+                findNearbyVets({
+                    skipUserMessage: true,
+                    manualLocation: data.location_query || null
+                });
+                loadSessions();
             } else {
                 if (data.user_message && data.user_message.id && userMsgDiv) {
                     userMsgDiv.dataset.messageId = data.user_message.id;
@@ -2039,13 +2051,27 @@ document.addEventListener('DOMContentLoaded', () => {
                             }
                         }
 
-                        // If hospitals found, display them using rich locator cards with multilingual guidance
+                        // If hospitals found, display them using rich locator cards with inline Leaflet map & multilingual guidance
                         if (data.nearby_hospitals && data.nearby_hospitals.length) {
-                            const hospitalsHtml = renderNearbyVetsHtml(data.nearby_hospitals, data.maps_search_url, {
+                            const renderedVets = renderNearbyVetsHtml(data.nearby_hospitals, data.maps_search_url, {
                                 guidance: data.guidance,
-                                emergency_instructions: data.emergency_instructions
+                                emergency_instructions: data.emergency_instructions,
+                                lat: lat,
+                                lon: lon
                             });
-                            appendRawMessage('model', hospitalsHtml);
+                            appendRawMessage('model', renderedVets.html);
+                            if (renderedVets.inlineMapId) {
+                                setTimeout(() => {
+                                    initInlineVetMap(
+                                        document.getElementById(renderedVets.inlineMapId),
+                                        data.nearby_hospitals,
+                                        lat,
+                                        lon,
+                                        null,
+                                        ''
+                                    );
+                                }, 80);
+                            }
                         } else {
                             appendMessage('model', 'No nearby veterinary clinics found for your location.');
                         }
@@ -2803,13 +2829,173 @@ document.addEventListener('DOMContentLoaded', () => {
     let infoWindow = null;
     let leafletMap = null;
     let leafletMarkers = [];
+    let leafletUserMarker = null;
+    let leafletRadiusCircle = null;
+    let lastUserLocation = null; // { lat, lon, label, radiusKm }
+
+    // Multilingual NLP client-side vet search intent detector + explicit city/area/PIN extraction
+    function detectVetSearchIntentClient(rawText) {
+        if (!rawText) return { matched: false, locationQuery: null };
+        const text = String(rawText).trim();
+        const lower = text.toLowerCase();
+
+        const patterns = [
+            /\b(vet|vets|veterinar\w*|animal\s+hospital|pet\s+hospital|pet\s+clinic|dog\s+clinic|cat\s+clinic|dog\s+hospital|cat\s+hospital|animal\s+clinic|animal\s+doctor|pet\s+doctor)\b/i,
+            /\b(find|show|search|locate|get|list|where(?:\s+is|\s+are)?|any|nearest|nearby|near\s+me|close\s+by|closest|around\s+me|local|emergency)\b.*\b(vet|veterinar\w*|hospital|hospitals|clinic|clinics|doctor)\b/i,
+            /\b(hospital|hospitals|clinic|clinics|vet|veterinar\w*)\b.*\b(near|nearby|nearest|close|around|location|pin\s*code|area|city|in\s+[a-z0-9])\b/i,
+            /(पशु\s*अस्पताल|पशु\s*चिकित्सक|जानवर\S*\s*का?\s*अस्पताल|नजदीकी\s*अस्पताल|पास\s*का\s*अस्पताल|आसपास\s*अस्पताल|वेट\s*क्लीनिक|वेट\s*हॉस्पिटल|पालतू\s*अस्पताल|आपातकालीन\s*पशु|क्लिनिक)/i,
+            /\b(nazdeeki|najdeeki|paas\s+ka|mere\s+paas)\b.*\b(vet|hospital|clinic|aspatal|doctor|pashu)\b/i,
+            /(ಪಶು\s*ಆಸ್ಪತ್ರೆ|ಪಶು\s*ವೈದ್ಯ|ಹತ್ತಿರದ\s*ಆಸ್ಪತ್ರೆ|ಹತ್ತಿರದ\s*ಕ್ಲಿನಿಕ್|ಪ್ರಾಣಿ\s*ಆಸ್ಪತ್ರೆ|ತುರ್ತು\s*ಪಶು|ವೆಟರ್ನರಿ|ಕ್ಲಿನಿಕ್|ಆಸ್ಪತ್ರೆ\s*ತೋರಿಸಿ|ವೈದ್ಯರು)/i,
+            /\b(hattirada|hattira|nanna\s+hattira)\b.*\b(vet|hospital|clinic|aspatre|pashu|vaidya)\b/i,
+            /(கால்நடை\s*மருத்துவமனை|கால்நடை\s*மருத்துவர்|அருகிலுள்ள\s*மருத்துவமனை|அருகில்\s*கிளினிக்|விலங்கு\s*மருத்துவமனை|அவசர\s*கால்நடை|மருத்துவமனை\s*காட்டு|கிளினிக்)/i,
+            /\b(pakathula|arugil|en\s+arugil)\b.*\b(vet|hospital|clinic|maruthuvamanai)\b/i,
+            /(పశు\s*వైద్యశాల|పశువుల\s*ఆసుపత్రి|పశు\s*వైద్యుడు|దగ్గరలోని\s*ఆసుపత్రి|దగ్గరలోని\s*క్లినిక్|నా\s*దగ్గర|అత్యవసర\s*పశు|ఆసుపత్రి\s*చూపించు|క్లినిక్)/i,
+            /\b(daggara|daggarloni|naa\s+daggara)\b.*\b(vet|hospital|clinic|aasupatri|pashu)\b/i,
+            /(മൃഗാശുപത്രി|അടുത്തുള്ള\s*മൃഗാശുപത്രി|വെറ്ററിനറി|ക്ലിനിക്ക്)/i,
+            /(जवळचे\s*पशु|पशु\s*रुग्णालय|जवळचे\s*रुग्णालय|क्लिनिक)/i,
+        ];
+
+        let matched = patterns.some(re => re.test(lower));
+        if (matched) {
+            const locSignal = /\b(find|show|search|locate|nearest|nearby|near|close|closest|around|where|address|directions|map|hospital|hospitals|clinic|clinics|emergency|list)\b|\b(hattirada|hattira|aspatre|daggara|daggarloni|aasupatri|nazdeeki|najdeeki|paas|aspatal|pakathula|arugil|maruthuvamanai|aduthulla|aashupathri|javalche|rugnalaya)\b|(ಹತ್ತಿರ|ಆಸ್ಪತ್ರೆ|ಕ್ಲಿನಿಕ್|ತೋರಿಸಿ|ಎಲ್ಲಿ|ಹುಡುಕಿ|ತುರ್ತು)|(नजदीक|पास|अस्पताल|क्लिनिक|दिखा|कहाँ|कहां|खोज|आपात)|(அருகி|மருத்துவமனை|கிளினிக்|காட்டு|எங்கே|அவசர)|(దగ్గర|ఆసుపత్రి|వైద్యశాల|క్లినిక్|చూపి|ఎక్కడ|అత్యవసర)|(അടുത്ത|മൃഗാശുപത്രി|ക്ലിനിക്ക്|എവിടെ)|(जवळ|रुग्णालय|क्लिनिक|दाखवा|कुठे)/i;
+            if (!locSignal.test(lower)) matched = false;
+        }
+        if (!matched) return { matched: false, locationQuery: null };
+
+        let locationQuery = null;
+        const pinMatch = text.match(/\b(\d{5,6})\b/);
+        if (pinMatch) {
+            locationQuery = pinMatch[1];
+        } else {
+            const locMatch = text.match(/\b(?:in|at|near|around)\s+([A-Za-z][A-Za-z\s,.\-]{2,40}?)(?:\s*$|[?.!,])/i);
+            if (locMatch) {
+                const candidate = locMatch[1].trim().replace(/[ ,.?!]+$/, '');
+                const skip = new Set(['me', 'my location', 'my area', 'here', 'this area', 'the area', 'town', 'city', 'emergency', 'my place', 'my house', 'my home', 'now', 'today', 'open', '24 hours', '24/7']);
+                if (!skip.has(candidate.toLowerCase()) && candidate.length >= 3) {
+                    locationQuery = candidate;
+                }
+            }
+        }
+        return { matched: true, locationQuery };
+    }
 
     function escapeHtml(s) {
         return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
     }
 
+    function formatDistanceKm(dist) {
+        if (dist === null || dist === undefined || dist === '' || Number.isNaN(Number(dist))) return '';
+        return `${Number(dist).toFixed(2).replace(/\.00$/, '')} km`;
+    }
+
+    function buildManualLocationBoxHtml(reasonText = '') {
+        return `
+            <div class="nv-manual-location-box">
+                ${reasonText ? `<div style="font-size:0.84rem; color:var(--text-primary);"><i class="fas fa-map-marker-alt" style="color:#ef4444;"></i> ${escapeHtml(reasonText)}</div>` : ''}
+                <div class="nv-manual-location-row">
+                    <input type="text" class="nv-manual-input" placeholder="Enter city, area, or PIN code (e.g. Indiranagar, 560038)" aria-label="Enter city, area, or PIN code">
+                    <button type="button" class="btn-primary small nv-manual-search-btn"><i class="fas fa-search"></i> Search</button>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="button" class="btn-outline small nv-retry-gps-btn"><i class="fas fa-crosshairs"></i> Use My GPS Location</button>
+                    <button type="button" class="btn-outline small nv-ip-fallback-btn"><i class="fas fa-globe"></i> Use Approximate IP Location</button>
+                </div>
+            </div>
+        `;
+    }
+
+    function buildPopupHtml(h, userLat, userLng) {
+        const distLabel = formatDistanceKm(h.distance_km);
+        const dirLink = h.directions_url || (
+            (userLat != null && userLng != null)
+                ? `https://www.google.com/maps/dir/?api=1&origin=${userLat},${userLng}&destination=${h.lat},${h.lng}`
+                : `https://www.google.com/maps/dir/?api=1&destination=${h.lat},${h.lng}`
+        );
+        const gmapsLink = h.maps_url || `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(h.name + ' ' + (h.address || ''))}`;
+        const phoneLine = h.phone ? `<div style="font-size:0.8rem;color:#059669;margin-bottom:4px;">📞 <a href="tel:${escapeHtml(h.phone)}" style="color:#059669;text-decoration:none;font-weight:600;">${escapeHtml(h.phone)}</a></div>` : '';
+        const hoursLine = h.opening_hours ? `<div style="font-size:0.78rem;color:#6d28d9;margin-bottom:6px;">🕒 ${escapeHtml(h.opening_hours)}</div>` : '';
+        return `
+            <div style="min-width:190px; font-family:inherit;">
+                <strong style="font-size:0.93rem;color:#0f172a;display:block;margin-bottom:3px;">${escapeHtml(h.name)}</strong>
+                <div style="font-size:0.8rem;color:#475569;margin-bottom:4px;">${escapeHtml(h.address || 'Address not listed')}</div>
+                ${distLabel ? `<div style="font-size:0.8rem;color:#2563eb;font-weight:600;margin-bottom:4px;">📍 ${distLabel} away</div>` : ''}
+                ${phoneLine}
+                ${hoursLine}
+                <div style="display:flex; gap:6px; margin-top:6px;">
+                    <a href="${dirLink}" target="_blank" rel="noopener" style="padding:4px 9px;background:#2563eb;color:#fff;border-radius:6px;font-size:0.78rem;text-decoration:none;font-weight:600;">Get Directions</a>
+                    <a href="${gmapsLink}" target="_blank" rel="noopener" style="padding:4px 8px;background:#f1f5f9;color:#334155;border-radius:6px;font-size:0.78rem;text-decoration:none;font-weight:600;">Google Maps</a>
+                </div>
+            </div>
+        `;
+    }
+
+    function initInlineVetMap(containerEl, hospitals, userLat, userLng, searchRadiusKm, locationLabel) {
+        if (!containerEl || typeof L === 'undefined') return;
+        const latNum = parseFloat(userLat);
+        const lngNum = parseFloat(userLng);
+        const hasUser = !Number.isNaN(latNum) && !Number.isNaN(lngNum);
+        const firstH = hospitals[0];
+        const center = hasUser ? [latNum, lngNum] : [parseFloat(firstH.lat) || 0, parseFloat(firstH.lng) || 0];
+
+        const inlineMap = L.map(containerEl, { scrollWheelZoom: false }).setView(center, 13);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '&copy; OpenStreetMap'
+        }).addTo(inlineMap);
+
+        const bounds = [];
+        if (hasUser) {
+            const userIcon = L.divIcon({ className: '', html: '<div class="nv-user-marker-pin"></div>', iconSize: [18, 18], iconAnchor: [9, 9] });
+            L.marker([latNum, lngNum], { icon: userIcon }).addTo(inlineMap)
+                .bindPopup(`<strong>You are here</strong>${locationLabel ? `<div style="font-size:0.78rem;color:#475569;">${escapeHtml(locationLabel)}</div>` : ''}`);
+            bounds.push([latNum, lngNum]);
+            if (searchRadiusKm) {
+                L.circle([latNum, lngNum], {
+                    radius: Number(searchRadiusKm) * 1000,
+                    color: '#3b82f6',
+                    fillColor: '#3b82f6',
+                    fillOpacity: 0.06,
+                    weight: 1.5,
+                    dashArray: '5,5',
+                }).addTo(inlineMap);
+            }
+        }
+
+        hospitals.forEach(h => {
+            const hLat = parseFloat(h.lat);
+            const hLng = parseFloat(h.lng);
+            if (Number.isNaN(hLat) || Number.isNaN(hLng)) return;
+            const clinicIcon = L.divIcon({
+                className: '',
+                html: '<div class="nv-clinic-marker-pin"><i class="fas fa-hospital-alt"></i></div>',
+                iconSize: [28, 28],
+                iconAnchor: [14, 28],
+                popupAnchor: [0, -24],
+            });
+            L.marker([hLat, hLng], { icon: clinicIcon }).addTo(inlineMap)
+                .bindPopup(buildPopupHtml(h, userLat, userLng));
+            bounds.push([hLat, hLng]);
+        });
+
+        if (bounds.length > 1) {
+            inlineMap.fitBounds(bounds, { padding: [26, 26] });
+        }
+        setTimeout(() => { inlineMap.invalidateSize(); }, 200);
+    }
+
     function renderNearbyVetsHtml(hospitals, mapsSearchUrl, meta = null) {
         const headingText = (meta && meta.heading) ? escapeHtml(meta.heading) : 'Nearest Veterinary Hospitals';
+        const radiusKm = (meta && meta.search_radius_km) ? meta.search_radius_km : null;
+        const userLat = (meta && meta.lat != null) ? meta.lat : '';
+        const userLng = (meta && meta.lon != null) ? meta.lon : '';
+        const locLabel = (meta && meta.location_label) ? meta.location_label : '';
+        const provider = (meta && meta.provider) ? meta.provider : '';
+        const inlineMapId = `nv-inline-map-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000)}`;
+
+        const radiusBadge = radiusKm ? `<span class="nv-badge radius"><i class="fas fa-circle-notch"></i> Within ${radiusKm} km</span>` : '';
+        const sourceBadge = provider === 'google_places'
+            ? `<span class="nv-badge hours">Google Places</span>`
+            : (provider === 'openstreetmap' ? `<span class="nv-badge hours">OpenStreetMap</span>` : '');
         const guidanceHtml = (meta && meta.guidance)
             ? `<div class="nv-guidance-text">${escapeHtml(meta.guidance)}</div>`
             : `<div class="nv-subtitle">Found ${hospitals ? hospitals.length : 0} clinic${(hospitals && hospitals.length > 1) ? 's' : ''} near your location</div>`;
@@ -2818,88 +3004,125 @@ document.addEventListener('DOMContentLoaded', () => {
             : '';
 
         if (!hospitals || !hospitals.length) {
-            return `
-                <div class="nearby-vets-container empty">
-                    <div class="nearby-vets-header">
-                        <div class="nv-title"><i class="fas fa-hospital-alt"></i> ${headingText}</div>
-                        ${guidanceHtml}
+            return {
+                inlineMapId: null,
+                html: `
+                    <div class="nearby-vets-container empty">
+                        <div class="nearby-vets-header">
+                            <div class="nv-header-row">
+                                <div class="nv-title"><i class="fas fa-hospital-alt"></i> ${headingText}</div>
+                                ${radiusBadge}
+                            </div>
+                            ${guidanceHtml}
+                        </div>
+                        ${buildManualLocationBoxHtml('Try another city, area, or PIN code:')}
+                        ${emergencyHtml}
+                        <div class="nearby-vets-footer">
+                            <a href="${mapsSearchUrl || 'https://www.google.com/maps/search/veterinary+hospital/'}" target="_blank" rel="noopener" class="btn-primary small" style="display:inline-flex; align-items:center; gap:6px;">
+                                <i class="fab fa-google"></i> Open Google Maps Search
+                            </a>
+                        </div>
                     </div>
-                    ${emergencyHtml}
-                    <div style="margin-top:10px;">
-                        <a href="${mapsSearchUrl || 'https://www.google.com/maps/search/veterinary+hospital/'}" target="_blank" class="btn-primary small" style="display:inline-flex; align-items:center; gap:6px;">
-                            <i class="fab fa-google"></i> Open Google Maps Search
-                        </a>
-                    </div>
-                </div>
-            `;
+                `
+            };
         }
 
         const cardsHtml = hospitals.map((h, idx) => {
             const nameEsc = escapeHtml(h.name);
-            const addrEsc = escapeHtml(h.address || 'Address available on map');
-            const distBadge = h.distance_km ? `<span class="nv-badge distance"><i class="fas fa-location-arrow"></i> ${h.distance_km} km away</span>` : '';
+            const addrEsc = escapeHtml(h.address || 'Address not listed');
+            const distText = formatDistanceKm(h.distance_km);
+            const distBadge = distText ? `<span class="nv-badge distance"><i class="fas fa-location-arrow"></i> ${distText} away</span>` : '';
             const ratingBadge = h.rating ? `<span class="nv-badge rating">⭐ ${h.rating}</span>` : '';
-            const phoneBadge = h.phone ? `<a href="tel:${h.phone}" class="nv-badge phone"><i class="fas fa-phone"></i> ${h.phone}</a>` : '';
+            const phoneBadge = h.phone ? `<a href="tel:${escapeHtml(h.phone)}" class="nv-badge phone"><i class="fas fa-phone"></i> ${escapeHtml(h.phone)}</a>` : '';
+            const hoursBadge = h.opening_hours ? `<span class="nv-badge hours"><i class="far fa-clock"></i> ${escapeHtml(h.opening_hours)}</span>` : '';
             const dirUrl = h.directions_url || `https://www.google.com/maps/dir/?api=1&destination=${h.lat},${h.lng}`;
             const mapsUrl = h.maps_url || `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(h.name + ' ' + (h.address || ''))}`;
 
             return `
-                <div class="nv-clinic-card" data-idx="${idx}" data-lat="${h.lat}" data-lng="${h.lng}" data-name="${nameEsc}" data-address="${addrEsc}" data-dist="${h.distance_km || ''}" data-dir="${dirUrl}" data-maps="${mapsUrl}">
+                <div class="nv-clinic-card" data-idx="${idx}" data-lat="${h.lat}" data-lng="${h.lng}" data-name="${nameEsc}" data-address="${addrEsc}" data-dist="${h.distance_km != null ? h.distance_km : ''}" data-phone="${escapeHtml(h.phone || '')}" data-hours="${escapeHtml(h.opening_hours || '')}" data-rating="${h.rating || ''}" data-dir="${escapeHtml(dirUrl)}" data-maps="${escapeHtml(mapsUrl)}">
                     <div class="nv-clinic-info">
                         <div class="nv-clinic-name">${nameEsc}</div>
-                        <div class="nv-clinic-addr"><i class="fas fa-map-pin" style="color:var(--primary); font-size:0.8rem;"></i> ${addrEsc}</div>
+                        <div class="nv-clinic-addr"><i class="fas fa-map-pin" style="color:var(--accent); font-size:0.8rem;"></i> ${addrEsc}</div>
                         <div class="nv-clinic-meta">
                             ${distBadge}
                             ${ratingBadge}
                             ${phoneBadge}
+                            ${hoursBadge}
                         </div>
                     </div>
                     <div class="nv-clinic-actions">
                         <button type="button" class="nv-action-btn view-map-btn" data-idx="${idx}" title="View on interactive map">
-                            <i class="fas fa-map-marked-alt"></i> Map
+                            <i class="fas fa-map-marked-alt"></i> View on Map
                         </button>
-                        <a href="${dirUrl}" target="_blank" class="nv-action-btn directions-btn" title="Navigate with Google Maps">
-                            <i class="fas fa-directions"></i> Go
+                        <a href="${escapeHtml(dirUrl)}" target="_blank" rel="noopener" class="nv-action-btn directions-btn" title="Get directions in Google Maps">
+                            <i class="fas fa-directions"></i> Get Directions
                         </a>
                     </div>
                 </div>
             `;
         }).join('');
 
-        return `
-            <div class="nearby-vets-container">
-                <div class="nearby-vets-header">
-                    <div class="nv-title"><i class="fas fa-hospital-alt"></i> ${headingText}</div>
-                    ${guidanceHtml}
+        return {
+            inlineMapId,
+            html: `
+                <div class="nearby-vets-container" data-user-lat="${userLat}" data-user-lng="${userLng}" data-radius-km="${radiusKm || ''}" data-location-label="${escapeHtml(locLabel)}">
+                    <div class="nearby-vets-header">
+                        <div class="nv-header-row">
+                            <div class="nv-title"><i class="fas fa-hospital-alt"></i> ${headingText}</div>
+                            <div style="display:flex; gap:6px; flex-wrap:wrap;">${radiusBadge}${sourceBadge}</div>
+                        </div>
+                        ${guidanceHtml}
+                    </div>
+                    <div id="${inlineMapId}" class="nv-inline-map" aria-label="Map of nearby veterinary hospitals"></div>
+                    <div class="nearby-vets-list">
+                        ${cardsHtml}
+                    </div>
+                    ${emergencyHtml}
+                    <div class="nearby-vets-footer">
+                        <button type="button" class="btn-primary small open-all-map-modal-btn">
+                            <i class="fas fa-expand-arrows-alt"></i> Fullscreen Map
+                        </button>
+                        ${mapsSearchUrl ? `<a href="${escapeHtml(mapsSearchUrl)}" target="_blank" rel="noopener" class="btn-outline small"><i class="fab fa-google"></i> Open in Google Maps</a>` : ''}
+                    </div>
                 </div>
-                <div class="nearby-vets-list">
-                    ${cardsHtml}
-                </div>
-                ${emergencyHtml}
-                <div class="nearby-vets-footer">
-                    <button type="button" class="btn-primary small open-all-map-modal-btn">
-                        <i class="fas fa-map-marked-alt"></i> View on Interactive Map
-                    </button>
-                    ${mapsSearchUrl ? `<a href="${mapsSearchUrl}" target="_blank" class="btn-outline small"><i class="fab fa-google"></i> Open in Google Maps</a>` : ''}
-                </div>
-            </div>
-        `;
+            `
+        };
     }
 
-    async function findNearbyVets() {
+    async function findNearbyVets(options = {}) {
+        const manualLocation = (options && options.manualLocation) ? String(options.manualLocation).trim() : null;
+        const useIp = !!(options && options.useIp);
+        const skipUserMessage = !!(options && options.skipUserMessage);
+        const userPromptText = (options && options.userPromptText)
+            ? options.userPromptText
+            : (manualLocation ? `🏥 Find veterinary hospitals near ${manualLocation}` : '🏥 Find nearest veterinary hospitals based on my location');
+
         if (!currentSessionId) {
             await createNewSession();
         }
 
-        // Add user prompt to chat
-        appendMessage('user', '🏥 Find nearest veterinary hospitals based on my location');
+        if (!skipUserMessage) {
+            appendMessage('user', userPromptText);
+        }
+
+        const initialStatus = manualLocation
+            ? `Searching real veterinary hospitals near "${escapeHtml(manualLocation)}" (5 km → 10 km → 20 km)...`
+            : (useIp
+                ? 'Finding approximate location & searching real veterinary hospitals (5 km → 10 km → 20 km)...'
+                : 'Requesting your current location (GPS) to find nearby veterinary hospitals...');
 
         const loadingMsgId = appendRawMessage('model', `
             <div class="vet-loading-msg" id="vet-loading-indicator">
                 <i class="fas fa-spinner fa-spin"></i>
-                <span>Getting your location & searching nearest veterinary clinics...</span>
+                <span class="vet-loading-text">${initialStatus}</span>
             </div>
         `);
+
+        const updateLoading = (msg) => {
+            const el = document.getElementById(loadingMsgId);
+            const span = el ? el.querySelector('.vet-loading-text') : null;
+            if (span) span.textContent = msg;
+        };
 
         const removeLoading = () => {
             const el = document.getElementById(loadingMsgId);
@@ -2910,73 +3133,128 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         };
 
-        const fetchClinics = async (lat, lon) => {
+        const showManualPrompt = (reason) => {
+            removeLoading();
+            appendRawMessage('model', `
+                <div class="nearby-vets-container empty">
+                    <div class="nearby-vets-header">
+                        <div class="nv-title"><i class="fas fa-hospital-alt"></i> Find Nearby Veterinary Hospitals</div>
+                    </div>
+                    ${buildManualLocationBoxHtml(reason)}
+                </div>
+            `);
+        };
+
+        const fetchClinics = async ({ lat = null, lon = null, location = null, ipFallback = false } = {}) => {
             try {
+                updateLoading('Searching real veterinary hospitals (5 km → 10 km → 20 km radius)...');
                 const params = new URLSearchParams();
                 if (lat != null && lon != null) {
                     params.set('lat', String(lat));
                     params.set('lon', String(lon));
                 }
+                if (location) params.set('location', location);
+                if (ipFallback) params.set('use_ip', '1');
                 params.set('language', getSelectedLanguage());
-                const url = `/api/nearby-vets?${params.toString()}`;
-                const resp = await fetch(url);
+
+                const resp = await fetch(`/api/nearby-vets?${params.toString()}`, { credentials: 'same-origin' });
                 removeLoading();
 
                 if (resp.status === 401) {
                     window.location.href = '/login';
                     return;
                 }
-                const data = await resp.json();
+                const data = await resp.json().catch(() => ({}));
+                if (data.needs_manual_location && (!data.nearby_hospitals || !data.nearby_hospitals.length)) {
+                    showManualPrompt(data.error || 'Could not determine your location. Please enter your city, area, or PIN code.');
+                    return;
+                }
                 if (data.error && (!data.nearby_hospitals || !data.nearby_hospitals.length)) {
-                    appendMessage('model', `Location lookup: ${data.error}`);
+                    showManualPrompt(data.error);
                     return;
                 }
 
                 const hospitals = data.nearby_hospitals || [];
-                const html = renderNearbyVetsHtml(hospitals, data.maps_search_url, {
+                lastUserLocation = {
+                    lat: data.lat,
+                    lon: data.lon,
+                    label: data.location_label || '',
+                    radiusKm: data.search_radius_km || null,
+                };
+
+                const rendered = renderNearbyVetsHtml(hospitals, data.maps_search_url, {
                     heading: data.heading,
                     guidance: data.guidance,
-                    emergency_instructions: data.emergency_instructions
+                    emergency_instructions: data.emergency_instructions,
+                    search_radius_km: data.search_radius_km,
+                    provider: data.provider,
+                    lat: data.lat,
+                    lon: data.lon,
+                    location_label: data.location_label,
                 });
-                appendRawMessage('model', html);
+                appendRawMessage('model', rendered.html);
 
-                // Auto-open map modal if hospitals found
-                if (hospitals.length > 0) {
-                    openMapModal(hospitals, 0);
+                if (rendered.inlineMapId && hospitals.length > 0) {
+                    setTimeout(() => {
+                        initInlineVetMap(
+                            document.getElementById(rendered.inlineMapId),
+                            hospitals,
+                            data.lat,
+                            data.lon,
+                            data.search_radius_km,
+                            data.location_label
+                        );
+                    }, 80);
                 }
                 await loadSessions();
             } catch (err) {
                 removeLoading();
                 console.error('Error finding vets:', err);
-                appendMessage('model', 'Failed to retrieve nearby clinics. Please check your network connection or location permissions.');
+                showManualPrompt('Network error while searching veterinary hospitals. Please check your connection and enter your city/area/PIN code or retry GPS.');
             }
         };
 
-        if (navigator.geolocation) {
-            navigator.geolocation.getCurrentPosition(
-                (pos) => {
-                    fetchClinics(pos.coords.latitude, pos.coords.longitude);
-                },
-                (err) => {
-                    console.warn('Browser geolocation failed/denied, falling back to IP lookup:', err);
-                    fetchClinics(null, null);
-                },
-                { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
-            );
-        } else {
-            fetchClinics(null, null);
+        if (manualLocation) {
+            await fetchClinics({ location: manualLocation });
+            return;
         }
+        if (useIp) {
+            await fetchClinics({ ipFallback: true });
+            return;
+        }
+
+        if (!navigator.geolocation) {
+            showManualPrompt('Your browser does not support automatic location detection. Please enter your city, area, or PIN code:');
+            return;
+        }
+
+        navigator.geolocation.getCurrentPosition(
+            (pos) => {
+                fetchClinics({ lat: pos.coords.latitude, lon: pos.coords.longitude });
+            },
+            (err) => {
+                console.warn('Browser geolocation denied/failed:', err);
+                let msg = 'Location access was unavailable. Please enter your city, area, or PIN code:';
+                if (err && err.code === 1) {
+                    msg = 'Location permission was denied. Enter your city, area, or PIN code below to find real veterinary hospitals:';
+                } else if (err && err.code === 3) {
+                    msg = 'Location request timed out. Enter your city, area, or PIN code below, or retry GPS:';
+                }
+                showManualPrompt(msg);
+            },
+            { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+        );
     }
 
     // Attach click listeners to all vet locator entry points
     const findVetsBtn = document.getElementById('find-vets-btn');
-    if (findVetsBtn) findVetsBtn.addEventListener('click', findNearbyVets);
+    if (findVetsBtn) findVetsBtn.addEventListener('click', () => findNearbyVets());
 
     const chipFindVets = document.getElementById('chip-find-vets');
-    if (chipFindVets) chipFindVets.addEventListener('click', findNearbyVets);
+    if (chipFindVets) chipFindVets.addEventListener('click', () => findNearbyVets());
 
     const cardFindVets = document.getElementById('card-find-vets');
-    if (cardFindVets) cardFindVets.addEventListener('click', findNearbyVets);
+    if (cardFindVets) cardFindVets.addEventListener('click', () => findNearbyVets());
 
     function loadGoogleMaps() {
         return new Promise((resolve, reject) => {
@@ -2991,7 +3269,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    function renderLeafletMap(hospitals, startIndex) {
+    function renderLeafletMap(hospitals, startIndex, userLoc = null) {
         if (typeof L === 'undefined') {
             console.warn('Leaflet library is not available');
             return;
@@ -3000,15 +3278,17 @@ document.addEventListener('DOMContentLoaded', () => {
         if (mapNotice) {
             if (!window.GOOGLE_BROWSER_KEY) {
                 mapNotice.style.display = 'block';
-                mapNotice.innerHTML = `<i class="fas fa-info-circle"></i> Showing interactive map via OpenStreetMap. To enable Google Maps view, add <code>GOOGLE_BROWSER_KEY</code> in your .env or Vercel environment variables.`;
+                mapNotice.innerHTML = `<i class="fas fa-info-circle"></i> Interactive map powered by Leaflet.js &amp; OpenStreetMap. Blue pin = your location, red pins = veterinary hospitals.`;
             } else {
                 mapNotice.style.display = 'none';
             }
         }
 
+        const effectiveUser = userLoc || lastUserLocation;
+        const hasUser = effectiveUser && !Number.isNaN(parseFloat(effectiveUser.lat)) && !Number.isNaN(parseFloat(effectiveUser.lon));
         const first = hospitals[startIndex] || hospitals[0];
-        const centerLat = parseFloat(first.lat) || 0;
-        const centerLng = parseFloat(first.lng) || 0;
+        const centerLat = parseFloat(first.lat) || (hasUser ? parseFloat(effectiveUser.lat) : 0);
+        const centerLng = parseFloat(first.lng) || (hasUser ? parseFloat(effectiveUser.lon) : 0);
 
         if (!leafletMap) {
             mapContainer.innerHTML = '';
@@ -3020,31 +3300,52 @@ document.addEventListener('DOMContentLoaded', () => {
         } else {
             leafletMarkers.forEach(m => leafletMap.removeLayer(m));
             leafletMarkers = [];
+            if (leafletUserMarker) { leafletMap.removeLayer(leafletUserMarker); leafletUserMarker = null; }
+            if (leafletRadiusCircle) { leafletMap.removeLayer(leafletRadiusCircle); leafletRadiusCircle = null; }
         }
 
         const bounds = [];
+        if (hasUser) {
+            const uLat = parseFloat(effectiveUser.lat);
+            const uLng = parseFloat(effectiveUser.lon);
+            const userIcon = L.divIcon({
+                className: '',
+                html: '<div class="nv-user-marker-pin"></div>',
+                iconSize: [18, 18],
+                iconAnchor: [9, 9],
+            });
+            leafletUserMarker = L.marker([uLat, uLng], { icon: userIcon }).addTo(leafletMap)
+                .bindPopup(`<strong>You are here</strong>${effectiveUser.label ? `<div style="font-size:0.8rem;color:#475569;">${escapeHtml(effectiveUser.label)}</div>` : ''}`);
+            bounds.push([uLat, uLng]);
+
+            if (effectiveUser.radiusKm) {
+                leafletRadiusCircle = L.circle([uLat, uLng], {
+                    radius: Number(effectiveUser.radiusKm) * 1000,
+                    color: '#3b82f6',
+                    fillColor: '#3b82f6',
+                    fillOpacity: 0.06,
+                    weight: 1.5,
+                    dashArray: '5,5',
+                }).addTo(leafletMap);
+            }
+        }
+
         hospitals.forEach((h, i) => {
             const lat = parseFloat(h.lat);
             const lng = parseFloat(h.lng);
-            if (isNaN(lat) || isNaN(lng)) return;
+            if (Number.isNaN(lat) || Number.isNaN(lng)) return;
             const latlng = [lat, lng];
             bounds.push(latlng);
 
-            const marker = L.marker(latlng).addTo(leafletMap);
-            const dirLink = h.directions_url || `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`;
-            const gmapsLink = h.maps_url || `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(h.name + ' ' + (h.address || ''))}`;
-
-            marker.bindPopup(`
-                <div style="min-width:180px; font-family:inherit;">
-                    <strong style="font-size:0.95rem;color:#1e293b;display:block;margin-bottom:4px;">${escapeHtml(h.name)}</strong>
-                    <div style="font-size:0.82rem;color:#64748b;margin-bottom:6px;">${escapeHtml(h.address || '')}</div>
-                    ${h.distance_km ? `<div style="font-size:0.82rem;color:var(--primary,#4f46e5);font-weight:600;margin-bottom:6px;">📍 ${h.distance_km} km away</div>` : ''}
-                    <div style="display:flex; gap:6px; margin-top:6px;">
-                        <a href="${dirLink}" target="_blank" style="padding:4px 8px;background:#4f46e5;color:#fff;border-radius:6px;font-size:0.78rem;text-decoration:none;font-weight:600;">🚗 Directions</a>
-                        <a href="${gmapsLink}" target="_blank" style="padding:4px 8px;background:#f1f5f9;color:#334155;border-radius:6px;font-size:0.78rem;text-decoration:none;font-weight:600;">Google Maps</a>
-                    </div>
-                </div>
-            `);
+            const clinicIcon = L.divIcon({
+                className: '',
+                html: '<div class="nv-clinic-marker-pin"><i class="fas fa-hospital-alt"></i></div>',
+                iconSize: [28, 28],
+                iconAnchor: [14, 28],
+                popupAnchor: [0, -24],
+            });
+            const marker = L.marker(latlng, { icon: clinicIcon }).addTo(leafletMap);
+            marker.bindPopup(buildPopupHtml(h, hasUser ? effectiveUser.lat : null, hasUser ? effectiveUser.lon : null));
             leafletMarkers.push(marker);
 
             if (i === startIndex) {
@@ -3053,7 +3354,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
 
-        if (bounds.length > 0 && startIndex === 0) {
+        if (bounds.length > 1 && startIndex === 0) {
             leafletMap.fitBounds(bounds, { padding: [35, 35] });
         }
 
@@ -3062,23 +3363,29 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 250);
     }
 
-    async function openMapModal(hospitals, startIndex = 0) {
+    async function openMapModal(hospitals, startIndex = 0, userLoc = null) {
         if (!hospitals || hospitals.length === 0) return;
         currentHospitals = hospitals;
         mapClinicList.innerHTML = '';
+        const effectiveUser = userLoc || lastUserLocation;
 
         hospitals.forEach((h, i) => {
             const item = document.createElement('div');
             item.className = 'map-clinic-item' + (i === startIndex ? ' active' : '');
-            const distText = h.distance_km ? `<span style="font-size:0.78rem;color:var(--primary);font-weight:600;"><i class="fas fa-location-arrow"></i> ${h.distance_km} km</span>` : '';
+            const distLabel = formatDistanceKm(h.distance_km);
+            const distText = distLabel ? `<span style="font-size:0.78rem;color:var(--accent);font-weight:600;"><i class="fas fa-location-arrow"></i> ${distLabel}</span>` : '';
             const ratingText = h.rating ? `<span style="font-size:0.78rem;color:#f59e0b;">⭐ ${h.rating}</span>` : '';
+            const phoneText = h.phone ? `<div style="font-size:0.76rem;color:#10b981;margin-top:2px;"><i class="fas fa-phone"></i> ${escapeHtml(h.phone)}</div>` : '';
+            const hoursText = h.opening_hours ? `<div style="font-size:0.74rem;color:var(--text-secondary);margin-top:2px;"><i class="far fa-clock"></i> ${escapeHtml(h.opening_hours)}</div>` : '';
             item.innerHTML = `
                 <strong style="display:block;margin-bottom:2px;">${escapeHtml(h.name)}</strong>
-                <div style="font-size:0.82rem;color:var(--text-secondary);margin-bottom:4px;">${escapeHtml(h.address || '')}</div>
+                <div style="font-size:0.82rem;color:var(--text-secondary);margin-bottom:4px;">${escapeHtml(h.address || 'Address not listed')}</div>
                 <div style="display:flex;justify-content:space-between;align-items:center;">
                     ${distText}
                     ${ratingText}
                 </div>
+                ${phoneText}
+                ${hoursText}
             `;
             item.addEventListener('click', () => {
                 document.querySelectorAll('.map-clinic-item').forEach(el => el.classList.remove('active'));
@@ -3091,7 +3398,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 } else if (leafletMap && leafletMarkers[i]) {
                     const lat = parseFloat(h.lat);
                     const lng = parseFloat(h.lng);
-                    if (!isNaN(lat) && !isNaN(lng)) {
+                    if (!Number.isNaN(lat) && !Number.isNaN(lng)) {
                         leafletMap.setView([lat, lng], 15);
                         leafletMarkers[i].openPopup();
                     }
@@ -3113,22 +3420,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 markers.forEach(m => m.setMap(null));
                 markers = [];
+                if (effectiveUser && !Number.isNaN(parseFloat(effectiveUser.lat)) && !Number.isNaN(parseFloat(effectiveUser.lon))) {
+                    new google.maps.Marker({
+                        position: { lat: parseFloat(effectiveUser.lat), lng: parseFloat(effectiveUser.lon) },
+                        map: mapInstance,
+                        title: 'You are here',
+                        icon: {
+                            path: google.maps.SymbolPath.CIRCLE,
+                            scale: 8,
+                            fillColor: '#2563eb',
+                            fillOpacity: 1,
+                            strokeColor: '#ffffff',
+                            strokeWeight: 2,
+                        }
+                    });
+                }
                 hospitals.forEach((h, i) => {
                     const pos = { lat: parseFloat(h.lat), lng: parseFloat(h.lng) };
                     const marker = new google.maps.Marker({ position: pos, map: mapInstance, title: h.name });
-                    const dirLink = h.directions_url || `https://www.google.com/maps/dir/?api=1&destination=${pos.lat},${pos.lng}`;
                     marker.addListener('click', () => {
-                        infoWindow.setContent(`
-                            <div style="min-width:180px;padding:4px;">
-                                <strong>${escapeHtml(h.name)}</strong>
-                                <div style="font-size:.85rem;color:#555;margin:4px 0;">${escapeHtml(h.address || '')}</div>
-                                ${h.distance_km ? `<div style="font-size:.85rem;color:#4f46e5;font-weight:600;">📍 ${h.distance_km} km away</div>` : ''}
-                                ${h.rating ? `<div>⭐ ${h.rating}</div>` : ''}
-                                <div style="margin-top:6px;">
-                                    <a href="${dirLink}" target="_blank" style="padding:4px 8px;background:#4f46e5;color:#fff;border-radius:4px;font-size:0.8rem;text-decoration:none;">🚗 Directions</a>
-                                </div>
-                            </div>
-                        `);
+                        infoWindow.setContent(buildPopupHtml(h, effectiveUser ? effectiveUser.lat : null, effectiveUser ? effectiveUser.lon : null));
                         infoWindow.open(mapInstance, marker);
                     });
                     markers.push(marker);
@@ -3137,56 +3448,94 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (markers[startIndex]) google.maps.event.trigger(markers[startIndex], 'click');
             } catch (err) {
                 console.warn('Google Maps JS loading failed, falling back to Leaflet:', err);
-                renderLeafletMap(hospitals, startIndex);
+                renderLeafletMap(hospitals, startIndex, effectiveUser);
             }
         } else {
-            renderLeafletMap(hospitals, startIndex);
+            renderLeafletMap(hospitals, startIndex, effectiveUser);
         }
     }
 
     if (closeMapBtn) closeMapBtn.addEventListener('click', () => { mapModal.style.display = 'none'; });
 
-    // Delegate clicks inside chat for vet cards and buttons
+    function extractContainerVets(container) {
+        const cards = Array.from(container.querySelectorAll('.nv-clinic-card'));
+        const hospitals = cards.map(c => ({
+            name: c.dataset.name,
+            address: c.dataset.address,
+            lat: c.dataset.lat,
+            lng: c.dataset.lng,
+            distance_km: c.dataset.dist !== '' ? Number(c.dataset.dist) : null,
+            phone: c.dataset.phone || null,
+            opening_hours: c.dataset.hours || null,
+            rating: c.dataset.rating || null,
+            directions_url: c.dataset.dir,
+            maps_url: c.dataset.maps,
+        }));
+        const userLoc = (container.dataset.userLat && container.dataset.userLng)
+            ? {
+                lat: parseFloat(container.dataset.userLat),
+                lon: parseFloat(container.dataset.userLng),
+                radiusKm: container.dataset.radiusKm ? Number(container.dataset.radiusKm) : null,
+                label: container.dataset.locationLabel || '',
+            }
+            : lastUserLocation;
+        return { hospitals, userLoc };
+    }
+
+    // Delegate clicks inside chat for vet cards, manual location input, and buttons
     document.addEventListener('click', (e) => {
-        // 1. Click on "View on Interactive Map" in footer
+        // 0. Manual city / area / PIN code search button
+        const manualBtn = e.target.closest && e.target.closest('.nv-manual-search-btn');
+        if (manualBtn) {
+            e.preventDefault();
+            const box = manualBtn.closest('.nv-manual-location-box');
+            const input = box ? box.querySelector('.nv-manual-input') : null;
+            const query = input ? input.value.trim() : '';
+            if (!query) {
+                if (input) input.focus();
+                return;
+            }
+            findNearbyVets({ manualLocation: query });
+            return;
+        }
+
+        // 0b. Retry GPS button
+        const gpsBtn = e.target.closest && e.target.closest('.nv-retry-gps-btn');
+        if (gpsBtn) {
+            e.preventDefault();
+            findNearbyVets({ skipUserMessage: true });
+            return;
+        }
+
+        // 0c. Approximate IP location fallback button
+        const ipBtn = e.target.closest && e.target.closest('.nv-ip-fallback-btn');
+        if (ipBtn) {
+            e.preventDefault();
+            findNearbyVets({ useIp: true, skipUserMessage: true });
+            return;
+        }
+
+        // 1. Click on "Fullscreen Map" in footer
         const openAllBtn = e.target.closest && e.target.closest('.open-all-map-modal-btn');
         if (openAllBtn) {
             e.preventDefault();
             const container = openAllBtn.closest('.nearby-vets-container');
             if (!container) return;
-            const cards = Array.from(container.querySelectorAll('.nv-clinic-card'));
-            const hospitals = cards.map(c => ({
-                name: c.dataset.name,
-                address: c.dataset.address,
-                lat: c.dataset.lat,
-                lng: c.dataset.lng,
-                distance_km: c.dataset.dist,
-                directions_url: c.dataset.dir,
-                maps_url: c.dataset.maps
-            }));
-            openMapModal(hospitals, 0);
+            const { hospitals, userLoc } = extractContainerVets(container);
+            openMapModal(hospitals, 0, userLoc);
             return;
         }
 
-        // 2. Click on "Map" button on a specific clinic card
+        // 2. Click on "View on Map" button on a specific clinic card
         const viewMapBtn = e.target.closest && e.target.closest('.view-map-btn');
         if (viewMapBtn) {
             e.preventDefault();
             const card = viewMapBtn.closest('.nv-clinic-card');
             const container = viewMapBtn.closest('.nearby-vets-container');
             if (!card || !container) return;
-            const cards = Array.from(container.querySelectorAll('.nv-clinic-card'));
-            const hospitals = cards.map(c => ({
-                name: c.dataset.name,
-                address: c.dataset.address,
-                lat: c.dataset.lat,
-                lng: c.dataset.lng,
-                distance_km: c.dataset.dist,
-                directions_url: c.dataset.dir,
-                maps_url: c.dataset.maps
-            }));
+            const { hospitals, userLoc } = extractContainerVets(container);
             const idx = parseInt(card.dataset.idx || '0', 10) || 0;
-            openMapModal(hospitals, idx);
+            openMapModal(hospitals, idx, userLoc);
             return;
         }
 
@@ -3195,18 +3544,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (clinicCard && !e.target.closest('a') && !e.target.closest('button')) {
             const container = clinicCard.closest('.nearby-vets-container');
             if (!container) return;
-            const cards = Array.from(container.querySelectorAll('.nv-clinic-card'));
-            const hospitals = cards.map(c => ({
-                name: c.dataset.name,
-                address: c.dataset.address,
-                lat: c.dataset.lat,
-                lng: c.dataset.lng,
-                distance_km: c.dataset.dist,
-                directions_url: c.dataset.dir,
-                maps_url: c.dataset.maps
-            }));
+            const { hospitals, userLoc } = extractContainerVets(container);
             const idx = parseInt(clinicCard.dataset.idx || '0', 10) || 0;
-            openMapModal(hospitals, idx);
+            openMapModal(hospitals, idx, userLoc);
             return;
         }
 
@@ -3226,6 +3566,15 @@ document.addEventListener('DOMContentLoaded', () => {
             }));
             const idx = parseInt(el.dataset.idx || '0', 10) || 0;
             openMapModal(hospitals, idx);
+        }
+    });
+
+    // Support pressing Enter inside manual city/area/PIN code input
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && e.target && e.target.classList && e.target.classList.contains('nv-manual-input')) {
+            e.preventDefault();
+            const query = e.target.value.trim();
+            if (query) findNearbyVets({ manualLocation: query });
         }
     });
 });

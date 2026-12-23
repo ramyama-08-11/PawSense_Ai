@@ -367,14 +367,19 @@ INTENT_PATTERNS: Dict[str, List[str]] = {
         r"(प्रशिक्षण|वर्तन|भीती)",
     ],
     "vet_search": [
-        r"\b(find|show|search|nearest|nearby|local|emergency)\s+(vet|veterinar|hospital|clinic)\b",
-        r"\b(vet|veterinar|hospital|clinic)\s+(near|close|around|location)\b",
-        r"(नजदीकी|पास का|अस्पताल|क्लिनिक|पशु चिकित्सक)",
-        r"(ಹತ್ತಿರದ|ಪಶು ಆಸ್ಪತ್ರೆ|ಕ್ಲಿನಿಕ್|ವೈದ್ಯರು)",
-        r"(அருகிலுள்ள|கால்நடை மருத்துவமனை|கிளினிக்)",
-        r"(దగ్గరలోని|పశు వైద్యశాల|ఆసుపత్రి|క్లినిక్)",
-        r"(അടുത്തുള്ള|മൃഗാശുപത്രി|വെറ്ററിനറി|ക്ലിനിക്ക്)",
-        r"(जवळचे|पशु रुग्णालय|क्लिनिक|डॉक्टर)",
+        r"\b(vet|vets|veterinar\w*|animal\s+hospital|pet\s+hospital|pet\s+clinic|dog\s+clinic|cat\s+clinic|dog\s+hospital|cat\s+hospital|animal\s+clinic|animal\s+doctor|pet\s+doctor)\b",
+        r"\b(find|show|search|locate|get|list|where(?:\s+is|\s+are)?|any|nearest|nearby|near\s+me|close\s+by|closest|around\s+me|local|emergency)\b.*\b(vet|veterinar\w*|hospital|hospitals|clinic|clinics|doctor)\b",
+        r"\b(hospital|hospitals|clinic|clinics|vet|veterinar\w*)\b.*\b(near|nearby|nearest|close|around|location|pin\s*code|area|city|in\s+[a-z0-9])\b",
+        r"(पशु\s*अस्पताल|पशु\s*चिकित्सक|जानवर\w*\s*का?\s*अस्पताल|नजदीकी\s*अस्पताल|पास\s*का\s*अस्पताल|आसपास\s*अस्पताल|वेट\s*क्लीनिक|वेट\s*हॉस्पिटल|पालतू\s*अस्पताल|आपातकालीन\s*पशु|क्लिनिक)",
+        r"\b(nazdeeki|najdeeki|paas\s+ka|mere\s+paas)\b.*\b(vet|hospital|clinic|aspatal|doctor|pashu)\b",
+        r"(ಪಶು\s*ಆಸ್ಪತ್ರೆ|ಪಶು\s*ವೈದ್ಯ|ಹತ್ತಿರದ\s*ಆಸ್ಪತ್ರೆ|ಹತ್ತಿರದ\s*ಕ್ಲಿನಿಕ್|ಪ್ರಾಣಿ\s*ಆಸ್ಪತ್ರೆ|ತುರ್ತು\s*ಪಶು|ವೆಟರ್ನರಿ|ಕ್ಲಿನಿಕ್|ಆಸ್ಪತ್ರೆ\s*ತೋರಿಸಿ|ವೈದ್ಯರು)",
+        r"\b(hattirada|hattira|nanna\s+hattira)\b.*\b(vet|hospital|clinic|aspatre|pashu|vaidya)\b",
+        r"(கால்நடை\s*மருத்துவமனை|கால்நடை\s*மருத்துவர்|அருகிலுள்ள\s*மருத்துவமனை|அருகில்\s*கிளினிக்|விலங்கு\s*மருத்துவமனை|அவசர\s*கால்நடை|மருத்துவமனை\s*காட்டு|கிளினிக்)",
+        r"\b(pakathula|arugil|en\s+arugil)\b.*\b(vet|hospital|clinic|maruthuvamanai)\b",
+        r"(పశు\s*వైద్యశాల|పశువుల\s*ఆసుపత్రి|పశు\s*వైద్యుడు|దగ్గరలోని\s*ఆసుపత్రి|దగ్గరలోని\s*క్లినిక్|నా\s*దగ్గర|అత్యవసర\s*పశు|ఆసుపత్రి\s*చూపించు|క్లినిక్)",
+        r"\b(daggara|daggarloni|naa\s+daggara)\b.*\b(vet|hospital|clinic|aasupatri|pashu)\b",
+        r"(മൃഗാശുപത്രി|അടുത്തുള്ള\s*മൃഗാശുപത്രി|വെറ്ററിനറി|ക്ലിനിക്ക്)",
+        r"(जवळचे\s*पशु|पशु\s*रुग्णालय|जवळचे\s*रुग्णालय|क्लिनिक)",
     ],
 }
 
@@ -912,6 +917,70 @@ def analyze_intent_and_context(text: str, recent_messages: Optional[List[Dict[st
         "has_context": bool(recent_messages),
         "context_turns": len(recent_messages) if recent_messages else 0,
     }
+
+
+def detect_vet_search_intent(text: str) -> Tuple[bool, Optional[str]]:
+    """
+    Detect whether the user is asking for nearby veterinary hospitals/clinics
+    across English, Kannada, Hindi, Tamil, Telugu, Malayalam, and Marathi
+    (including romanized queries). Also extracts an optional city/area/PIN code
+    if explicitly mentioned in the query (e.g. 'vet hospital in Indiranagar' or
+    'pet clinic near 560001').
+    """
+    if not text:
+        return False, None
+    clean = preprocess_text(text)
+    lower = clean.lower()
+
+    matched = False
+    for pat in INTENT_PATTERNS.get("vet_search", []):
+        if re.search(pat, lower, re.IGNORECASE):
+            matched = True
+            break
+
+    # Exclude purely informational vaccine/diet/symptom questions that merely say "vet"
+    # without asking to find/locate/show a hospital/clinic/nearby vet.
+    if matched:
+        loc_verbs_or_nouns = re.search(
+            r"\b(find|show|search|locate|nearest|nearby|near|close|closest|around|where|address|directions|map|hospital|hospitals|clinic|clinics|emergency|list)\b"
+            r"|\b(hattirada|hattira|aspatre|daggara|daggarloni|aasupatri|nazdeeki|najdeeki|paas|aspatal|pakathula|arugil|maruthuvamanai|aduthulla|aashupathri|javalche|rugnalaya)\b"
+            r"|(ಹತ್ತಿರ|ಆಸ್ಪತ್ರೆ|ಕ್ಲಿನಿಕ್|ತೋರಿಸಿ|ಎಲ್ಲಿ|ಹುಡುಕಿ|ತುರ್ತು)"
+            r"|(नजदीक|पास|अस्पताल|क्लिनिक|दिखा|कहाँ|कहां|खोज|आपात)"
+            r"|(அருகி|மருத்துவமனை|கிளினிக்|காட்டு|எங்கே|அவசர)"
+            r"|(దగ్గర|ఆసుపత్రి|వైద్యశాల|క్లినిక్|చూపి|ఎక్కడ|అత్యవసర)"
+            r"|(അടുത്ത|മൃഗാശുപത്രി|ക്ലിനിക്ക്|എവിടെ)"
+            r"|(जवळ|रुग्णालय|क्लिनिक|दाखवा|कुठे)",
+            lower,
+            re.IGNORECASE,
+        )
+        if not loc_verbs_or_nouns:
+            matched = False
+
+    if not matched:
+        return False, None
+
+    # Extract explicit location / PIN code if present (e.g., "in Mysuru", "near 560001")
+    location_query = None
+    pin_match = re.search(r"\b(\d{5,6})\b", clean)
+    if pin_match:
+        location_query = pin_match.group(1)
+    else:
+        loc_match = re.search(
+            r"\b(?:in|at|near|around)\s+([A-Za-z][A-Za-z\s,.\-]{2,40}?)(?:\s*$|[?.!,])",
+            clean,
+            re.IGNORECASE,
+        )
+        if loc_match:
+            candidate = loc_match.group(1).strip(" ,.?!")
+            skip_words = {
+                "me", "my location", "my area", "here", "this area", "the area",
+                "town", "city", "emergency", "my place", "my house", "my home",
+                "now", "today", "open", "24 hours", "24/7",
+            }
+            if candidate.lower() not in skip_words and len(candidate) >= 3:
+                location_query = candidate
+
+    return True, location_query
 
 
 def build_context_window(messages: Optional[List[Any]], max_turns: int = 6) -> str:

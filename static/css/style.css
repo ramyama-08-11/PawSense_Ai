@@ -6,6 +6,7 @@
     --text-secondary: #64748b;
     --border-color: rgba(203,213,225,0.7);
     --accent: #3b82f6;
+    --primary: #3b82f6;
     --accent2: #8b5cf6;
     --gradient: linear-gradient(135deg,#3b82f6,#8b5cf6);
     --shadow: 0 4px 24px rgba(59,130,246,0.10);
@@ -20,6 +21,7 @@
     --text-secondary: #94a3b8;
     --border-color: rgba(51,65,85,0.6);
     --accent: #60a5fa;
+    --primary: #60a5fa;
     --accent2: #a78bfa;
     --shadow: 0 4px 24px rgba(0,0,0,0.4);
 }
@@ -922,10 +924,109 @@ body{
 .nv-badge.phone:hover {
     background: rgba(16,185,129,0.2);
 }
+.nv-badge.hours {
+    background: rgba(139,92,246,0.12);
+    color: #7c3aed;
+}
+[data-theme="dark"] .nv-badge.hours {
+    color: #c4b5fd;
+}
+.nv-badge.radius {
+    background: rgba(59,130,246,0.1);
+    color: var(--accent);
+}
+.nv-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.nv-inline-map {
+    width: 100%;
+    height: 220px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--border-color);
+    background: #e5e7eb;
+    margin-top: 4px;
+}
+.nv-manual-location-box {
+    margin-top: 10px;
+    padding: 12px;
+    border-radius: 12px;
+    background: rgba(59,130,246,0.06);
+    border: 1px solid rgba(59,130,246,0.24);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.nv-manual-location-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.nv-manual-input {
+    flex: 1;
+    min-width: 170px;
+    padding: 8px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-message-model);
+    color: var(--text-primary);
+    font-size: 0.86rem;
+    outline: none;
+}
+.nv-manual-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(59,130,246,0.14);
+}
+.nv-user-marker-pin {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #2563eb;
+    border: 3px solid #ffffff;
+    box-shadow: 0 0 0 4px rgba(37,99,235,0.32), 0 2px 6px rgba(0,0,0,0.35);
+}
+.nv-clinic-marker-pin {
+    width: 28px;
+    height: 28px;
+    border-radius: 50% 50% 50% 0;
+    background: #ef4444;
+    border: 2px solid #ffffff;
+    transform: rotate(-45deg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 3px 8px rgba(239,68,68,0.45);
+}
+.nv-clinic-marker-pin i {
+    transform: rotate(45deg);
+    color: #fff;
+    font-size: 0.72rem;
+}
 .nv-clinic-actions {
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-shrink: 0;
+}
+@media (max-width: 600px) {
+    .nv-clinic-card {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+    .nv-clinic-actions {
+        width: 100%;
+    }
+    .nv-action-btn {
+        flex: 1;
+        justify-content: center;
+    }
+    .nv-inline-map {
+        height: 190px;
+    }
 }
 .nv-action-btn {
     display: inline-flex;

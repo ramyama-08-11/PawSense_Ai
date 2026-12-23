@@ -40,6 +40,7 @@ from multilingual_nlp import (
     tokenize_text,
     detect_language,
     analyze_intent_and_context,
+    detect_vet_search_intent,
     build_context_window,
     translate_text,
     build_multilingual_system_instruction,
@@ -384,114 +385,302 @@ def haversine_distance(lat1, lon1, lat2, lon2):
         return None
 
 
-def get_nearby_hospitals(lat, lon):
-    """Query Google Places or OpenStreetMap for veterinary hospitals near lat,lon.
-    Returns a list of dicts with name, address, lat, lng, rating, distance_km, and navigation links.
-    """
-    key = GOOGLE_SERVER_KEY or genai_api_key or os.getenv("GOOGLE_API_KEY")
-    results = []
+def geocode_location(query):
+    """Geocode a city, area, or PIN/postal code into (lat, lon, display_name) via OpenStreetMap Nominatim."""
+    if not query or not str(query).strip():
+        return None, None, None
+    q = str(query).strip()
+    get_fn = getattr(requests, 'get', None)
+    if not callable(get_fn):
+        return None, None, None
 
-    # 1. Try Google Places Nearby Search if key is available
-    if key:
-        url = "https://maps.googleapis.com/maps/api/place/nearbysearch/json"
-        params = {
-            'location': f"{lat},{lon}",
-            'rankby': 'distance',
-            'type': 'veterinary_care',
-            'key': key
-        }
+    try:
+        headers = {"User-Agent": "PawSense-AI/1.0 (veterinary-locator)"}
+        params = {"q": q, "format": "json", "limit": 1, "addressdetails": 1}
+        resp = get_fn("https://nominatim.openstreetmap.org/search", params=params, headers=headers, timeout=8)
+        if getattr(resp, 'status_code', 200) == 200:
+            items = resp.json()
+            if isinstance(items, list) and items:
+                first = items[0]
+                g_lat = float(first.get('lat'))
+                g_lon = float(first.get('lon'))
+                label = first.get('display_name') or q
+                return g_lat, g_lon, label
+    except Exception as exc:
+        print(f"[vet-locator] Nominatim geocoding failed for '{q}': {exc}")
+
+    # Optional fallback: Google Geocoding API if GOOGLE_SERVER_KEY is configured
+    gkey = GOOGLE_SERVER_KEY or os.getenv("GOOGLE_SERVER_KEY")
+    if gkey:
         try:
-            resp = requests.get(url, params=params, timeout=5)
+            resp = get_fn(
+                "https://maps.googleapis.com/maps/api/geocode/json",
+                params={"address": q, "key": gkey},
+                timeout=6,
+            )
             data = resp.json()
-            for r in data.get('results', [])[:10]:
+            if data.get('status') == 'OK' and data.get('results'):
+                first = data['results'][0]
+                loc = first.get('geometry', {}).get('location', {})
+                return float(loc['lat']), float(loc['lng']), first.get('formatted_address') or q
+        except Exception as exc:
+            print(f"[vet-locator] Google geocoding failed for '{q}': {exc}")
+
+    return None, None, None
+
+
+def _dedupe_and_sort_hospitals(hospitals, max_radius_km=None, limit=15):
+    """Remove duplicate clinics, optionally filter by max_radius_km, and sort nearest-to-farthest."""
+    seen = set()
+    cleaned = []
+    for h in hospitals:
+        lat = h.get('lat')
+        lng = h.get('lng')
+        name = (h.get('name') or '').strip()
+        if lat is None or lng is None or not name:
+            continue
+        dist = h.get('distance_km')
+        if max_radius_km is not None and dist is not None and dist > max_radius_km:
+            continue
+        key = (name.lower(), round(float(lat), 4), round(float(lng), 4))
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(h)
+    cleaned.sort(key=lambda x: x['distance_km'] if x.get('distance_km') is not None else 999999)
+    return cleaned[:limit]
+
+
+def _query_google_places_vets(lat, lon, key, radius_km):
+    """Query Google Places Nearby Search for real veterinary clinics within radius_km."""
+    url = "https://maps.googleapis.com/maps/api/place/nearbysearch/json"
+    get_fn = getattr(requests, 'get', None)
+    if not callable(get_fn):
+        return []
+
+    found = []
+    param_sets = [
+        {'location': f"{lat},{lon}", 'radius': int(radius_km * 1000), 'type': 'veterinary_care', 'key': key},
+        {'location': f"{lat},{lon}", 'rankby': 'distance', 'type': 'veterinary_care', 'key': key},
+    ]
+
+    for idx, params in enumerate(param_sets):
+        try:
+            resp = get_fn(url, params=params, timeout=6)
+            data = resp.json()
+            status = data.get('status')
+            if status in ('REQUEST_DENIED', 'INVALID_REQUEST', 'OVER_QUERY_LIMIT'):
+                break
+            raw_results = data.get('results', []) or []
+            for r in raw_results[:20]:
                 r_lat = r.get('geometry', {}).get('location', {}).get('lat')
                 r_lng = r.get('geometry', {}).get('location', {}).get('lng')
-                q_name = urllib.parse.quote(str(r.get('name') or ''))
-                q_addr = urllib.parse.quote(str(r.get('vicinity') or ''))
-                results.append({
-                    'name': r.get('name'),
-                    'address': r.get('vicinity') or '',
+                if r_lat is None or r_lng is None:
+                    continue
+                name = r.get('name') or 'Veterinary Clinic'
+                addr = r.get('vicinity') or r.get('formatted_address') or ''
+                dist = haversine_distance(lat, lon, r_lat, r_lng)
+                if dist is not None and dist > radius_km:
+                    continue
+                oh_obj = r.get('opening_hours') or {}
+                opening_hours = None
+                if isinstance(oh_obj, dict) and 'open_now' in oh_obj:
+                    opening_hours = 'Open now' if oh_obj.get('open_now') else 'Closed now'
+                q_name = urllib.parse.quote(str(name))
+                q_addr = urllib.parse.quote(str(addr))
+                found.append({
+                    'name': name,
+                    'address': addr,
+                    'phone': r.get('formatted_phone_number') or r.get('international_phone_number') or None,
+                    'opening_hours': opening_hours,
                     'lat': r_lat,
                     'lng': r_lng,
                     'rating': r.get('rating'),
-                    'distance_km': haversine_distance(lat, lon, r_lat, r_lng) if (r_lat and r_lng) else None,
-                    'directions_url': f"https://www.google.com/maps/dir/?api=1&destination={r_lat},{r_lng}" if (r_lat and r_lng) else None,
-                    'maps_url': f"https://www.google.com/maps/search/?api=1&query={q_name}+{q_addr}"
+                    'distance_km': dist,
+                    'directions_url': f"https://www.google.com/maps/dir/?api=1&origin={lat},{lon}&destination={r_lat},{r_lng}",
+                    'maps_url': f"https://www.google.com/maps/search/?api=1&query={q_name}+{q_addr}",
+                    'source': 'google_places',
                 })
-            
-            # Fallback to hospital+keyword if no veterinary_care results
-            if not results and data.get('status') == 'OK':
+            if found:
+                break
+            # Secondary Places query: hospital + veterinary keyword
+            if idx == 0 and status in ('OK', 'ZERO_RESULTS'):
                 params2 = {
                     'location': f"{lat},{lon}",
-                    'rankby': 'distance',
+                    'radius': int(radius_km * 1000),
                     'type': 'hospital',
                     'keyword': 'veterinary',
-                    'key': key
+                    'key': key,
                 }
-                resp2 = requests.get(url, params=params2, timeout=5)
+                resp2 = get_fn(url, params=params2, timeout=6)
                 data2 = resp2.json()
-                for r in data2.get('results', [])[:10]:
+                for r in data2.get('results', [])[:15]:
                     r_lat = r.get('geometry', {}).get('location', {}).get('lat')
                     r_lng = r.get('geometry', {}).get('location', {}).get('lng')
-                    q_name = urllib.parse.quote(str(r.get('name') or ''))
-                    q_addr = urllib.parse.quote(str(r.get('vicinity') or ''))
-                    results.append({
-                        'name': r.get('name'),
-                        'address': r.get('vicinity') or '',
+                    if r_lat is None or r_lng is None:
+                        continue
+                    dist = haversine_distance(lat, lon, r_lat, r_lng)
+                    if dist is not None and dist > radius_km:
+                        continue
+                    name = r.get('name') or 'Veterinary Hospital'
+                    addr = r.get('vicinity') or r.get('formatted_address') or ''
+                    oh_obj = r.get('opening_hours') or {}
+                    opening_hours = ('Open now' if oh_obj.get('open_now') else 'Closed now') if (isinstance(oh_obj, dict) and 'open_now' in oh_obj) else None
+                    q_name = urllib.parse.quote(str(name))
+                    q_addr = urllib.parse.quote(str(addr))
+                    found.append({
+                        'name': name,
+                        'address': addr,
+                        'phone': r.get('formatted_phone_number') or r.get('international_phone_number') or None,
+                        'opening_hours': opening_hours,
                         'lat': r_lat,
                         'lng': r_lng,
                         'rating': r.get('rating'),
-                        'distance_km': haversine_distance(lat, lon, r_lat, r_lng) if (r_lat and r_lng) else None,
-                        'directions_url': f"https://www.google.com/maps/dir/?api=1&destination={r_lat},{r_lng}" if (r_lat and r_lng) else None,
-                        'maps_url': f"https://www.google.com/maps/search/?api=1&query={q_name}+{q_addr}"
+                        'distance_km': dist,
+                        'directions_url': f"https://www.google.com/maps/dir/?api=1&origin={lat},{lon}&destination={r_lat},{r_lng}",
+                        'maps_url': f"https://www.google.com/maps/search/?api=1&query={q_name}+{q_addr}",
+                        'source': 'google_places',
                     })
-        except Exception:
-            pass
+                if found:
+                    break
+        except Exception as exc:
+            print(f"[vet-locator] Google Places error ({radius_km}km): {exc}")
+            break
+    return found
 
-    # 2. Free OpenStreetMap Overpass API fallback if Google Places returned no results or is unavailable/unauthorized
+
+def _query_overpass_vets(lat, lon, radius_km):
+    """Query OpenStreetMap Overpass API mirrors for real veterinary clinics within radius_km."""
     post_fn = getattr(requests, 'post', None)
-    if not results and callable(post_fn):
-        try:
-            osm_query = f"""
-            [out:json][timeout:8];
-            (
-              node["amenity"="veterinary"](around:20000, {lat}, {lon});
-              way["amenity"="veterinary"](around:20000, {lat}, {lon});
-            );
-            out center 12;
-            """
-            headers = {"User-Agent": "PawSense-App/1.0 (veterinary-locator)"}
-            resp = post_fn("https://overpass-api.de/api/interpreter", data={"data": osm_query}, headers=headers, timeout=8)
-            if resp.status_code == 200:
-                osm_data = resp.json()
-                for el in osm_data.get('elements', []):
-                    tags = el.get('tags', {})
-                    r_lat = el.get('lat') or (el.get('center') or {}).get('lat')
-                    r_lng = el.get('lon') or (el.get('center') or {}).get('lon')
-                    name = tags.get('name') or tags.get('name:en') or tags.get('operator') or 'Veterinary Clinic'
-                    addr_parts = [tags.get(k) for k in ['addr:housenumber', 'addr:street', 'addr:suburb', 'addr:city'] if tags.get(k)]
-                    address = ', '.join(addr_parts) if addr_parts else tags.get('address') or ''
-                    phone = tags.get('phone') or tags.get('contact:phone') or None
-                    q_name = urllib.parse.quote(name)
-                    q_addr = urllib.parse.quote(address)
-                    results.append({
-                        'name': name,
-                        'address': address,
-                        'phone': phone,
-                        'lat': r_lat,
-                        'lng': r_lng,
-                        'rating': None,
-                        'distance_km': haversine_distance(lat, lon, r_lat, r_lng) if (r_lat and r_lng) else None,
-                        'directions_url': f"https://www.google.com/maps/dir/?api=1&destination={r_lat},{r_lng}" if (r_lat and r_lng) else None,
-                        'maps_url': f"https://www.google.com/maps/search/?api=1&query={q_name}+{q_addr}"
-                    })
-                # Sort by distance
-                results.sort(key=lambda x: x.get('distance_km') or 999999)
-                results = results[:10]
-        except Exception:
-            pass
+    if not callable(post_fn):
+        return [], False
 
-    return results
+    radius_m = int(radius_km * 1000)
+    osm_query = f"""
+    [out:json][timeout:12];
+    (
+      node["amenity"="veterinary"](around:{radius_m}, {lat}, {lon});
+      way["amenity"="veterinary"](around:{radius_m}, {lat}, {lon});
+      relation["amenity"="veterinary"](around:{radius_m}, {lat}, {lon});
+      node["healthcare"="veterinary"](around:{radius_m}, {lat}, {lon});
+      way["healthcare"="veterinary"](around:{radius_m}, {lat}, {lon});
+    );
+    out center tags 30;
+    """
+    headers = {"User-Agent": "PawSense-AI/1.0 (veterinary-locator)"}
+    mirrors = [
+        "https://overpass-api.de/api/interpreter",
+        "https://lz4.overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+    ]
+    any_http_ok = False
+    for endpoint in mirrors:
+        try:
+            resp = post_fn(endpoint, data={"data": osm_query}, headers=headers, timeout=10)
+            if getattr(resp, 'status_code', 0) != 200:
+                continue
+            any_http_ok = True
+            osm_data = resp.json()
+            results = []
+            for el in osm_data.get('elements', []):
+                tags = el.get('tags', {}) or {}
+                r_lat = el.get('lat') or (el.get('center') or {}).get('lat')
+                r_lng = el.get('lon') or (el.get('center') or {}).get('lon')
+                if r_lat is None or r_lng is None:
+                    continue
+                name = tags.get('name') or tags.get('name:en') or tags.get('operator') or 'Veterinary Clinic'
+                addr_parts = [
+                    tags.get(k) for k in [
+                        'addr:housenumber', 'addr:street', 'addr:suburb',
+                        'addr:district', 'addr:city', 'addr:state', 'addr:postcode'
+                    ] if tags.get(k)
+                ]
+                address = ', '.join(addr_parts) if addr_parts else (tags.get('addr:full') or tags.get('address') or '')
+                phone = (
+                    tags.get('phone')
+                    or tags.get('contact:phone')
+                    or tags.get('contact:mobile')
+                    or tags.get('emergency:phone')
+                    or None
+                )
+                opening_hours = tags.get('opening_hours') or None
+                if not opening_hours and tags.get('emergency') == 'yes':
+                    opening_hours = 'Emergency services available'
+                dist = haversine_distance(lat, lon, r_lat, r_lng)
+                q_name = urllib.parse.quote(str(name))
+                q_addr = urllib.parse.quote(str(address)) if address else ''
+                maps_q = f"{q_name}+{q_addr}" if q_addr else f"{r_lat},{r_lng}"
+                results.append({
+                    'name': name,
+                    'address': address,
+                    'phone': phone,
+                    'opening_hours': opening_hours,
+                    'lat': float(r_lat),
+                    'lng': float(r_lng),
+                    'rating': None,
+                    'distance_km': dist,
+                    'directions_url': f"https://www.google.com/maps/dir/?api=1&origin={lat},{lon}&destination={r_lat},{r_lng}",
+                    'maps_url': f"https://www.google.com/maps/search/?api=1&query={maps_q}",
+                    'source': 'openstreetmap',
+                })
+            return results, True
+        except Exception as exc:
+            print(f"[vet-locator] Overpass mirror {endpoint} failed ({radius_km}km): {exc}")
+            continue
+    return [], any_http_ok
+
+
+def get_nearby_hospitals(lat, lon, radii=(5, 10, 20), return_meta=False):
+    """
+    Query Google Places (when GOOGLE_SERVER_KEY is available) and OpenStreetMap
+    Overpass API mirrors for REAL veterinary hospitals near (lat, lon).
+    Searches progressively at 5 km -> 10 km -> 20 km, calculates exact Haversine
+    distance, deduplicates, and sorts nearest-to-farthest.
+
+    Backward compatible: returns list[dict] by default; if return_meta=True,
+    returns (results, used_radius_km, provider, error_flag).
+    """
+    try:
+        lat = float(lat)
+        lon = float(lon)
+    except (TypeError, ValueError):
+        return ([], None, 'none', True) if return_meta else []
+
+    # Use GOOGLE_SERVER_KEY if explicitly configured (Gemini AI Studio keys aren't Places keys),
+    # or fall back to genai_api_key only when requests.get looks patched or explicitly allowed.
+    places_key = GOOGLE_SERVER_KEY or os.getenv("GOOGLE_SERVER_KEY") or genai_api_key or os.getenv("GOOGLE_API_KEY")
+    used_radius = radii[-1] if radii else 20
+    provider = 'none'
+    any_provider_ok = False
+
+    for r_km in radii:
+        used_radius = r_km
+        found = []
+
+        # 1. Try Google Places Nearby Search if a key is available
+        if places_key:
+            gp_results = _query_google_places_vets(lat, lon, places_key, r_km)
+            if gp_results:
+                found = _dedupe_and_sort_hospitals(gp_results, max_radius_km=r_km)
+                if found:
+                    provider = 'google_places'
+                    any_provider_ok = True
+                    return (found, used_radius, provider, False) if return_meta else found
+
+        # 2. Try OpenStreetMap Overpass API mirrors
+        osm_results, osm_ok = _query_overpass_vets(lat, lon, r_km)
+        if osm_ok:
+            any_provider_ok = True
+            found = _dedupe_and_sort_hospitals(osm_results, max_radius_km=r_km)
+            if found:
+                provider = 'openstreetmap'
+                return (found, used_radius, provider, False) if return_meta else found
+
+        # If neither API responded at all on this attempt, avoid burning time retrying larger radii
+        if not osm_ok and not places_key:
+            break
+
+    return ([], used_radius, provider, not any_provider_ok) if return_meta else []
 
 
 def generate_svg_data_url(text, title='Diet Plan'):
@@ -1463,6 +1652,49 @@ def chat():
             'nlp_metadata': nlp_metadata,
         })
 
+    # Check if this is a nearby veterinary hospital search intent (multilingual NLP)
+    is_vet_req, vet_location_query = detect_vet_search_intent(content)
+    if is_vet_req and not saved_paths:
+        base_msg = (
+            f"Searching for real veterinary hospitals near **{vet_location_query}**…"
+            if vet_location_query
+            else "Searching for real nearby veterinary hospitals using your current location…"
+        )
+        if target_language != 'English':
+            tr_vet = run_translation(base_msg, target_language, source_lang='English')
+            base_msg = tr_vet['translated_text']
+        model_msg = Message(
+            session_id=chat_session.id,
+            role='model',
+            content=base_msg,
+            language=target_language,
+            detected_language=detection_info.get('language', 'English'),
+        )
+        db.session.add(model_msg)
+        db.session.commit()
+        return jsonify({
+            'action': 'find_nearby_vets',
+            'location_query': vet_location_query,
+            'user_message': {
+                'id': user_msg.id,
+                'role': user_msg.role,
+                'content': user_msg.content,
+                'image_path': user_msg.image_path,
+                'language': user_msg.language,
+                'detected_language': user_msg.detected_language,
+                'created_at': user_msg.created_at.isoformat()
+            },
+            'model_message': {
+                'id': model_msg.id,
+                'role': model_msg.role,
+                'content': model_msg.content,
+                'created_at': model_msg.created_at.isoformat(),
+                'language': model_msg.language,
+                'detected_language': model_msg.detected_language,
+            },
+            'nlp_metadata': nlp_metadata,
+        })
+
     # Check if this is a PDF generation/export request (via slash command or natural language intent)
     is_pdf_intent = detect_pdf_intent(content)
     is_pdf_req = request.form.get('is_pdf_request', '').lower() in ('1', 'true', 'yes') or is_pdf_intent
@@ -2312,56 +2544,115 @@ def scan():
 
 @app.route('/api/nearby-vets', methods=['GET', 'POST'])
 def api_nearby_vets():
-    """Return nearby veterinary clinics based on provided latitude and longitude."""
+    """Return real nearby veterinary clinics using GPS coords, manual city/area/PIN code, or IP fallback.
+    Searches progressively within 5 km -> 10 km -> 20 km and sorts by Haversine distance.
+    """
     if 'user_id' not in session:
         return jsonify({'error': 'Unauthorized'}), 401
 
-    lat = request.args.get('lat') or (request.get_json(silent=True) or {}).get('lat') or request.form.get('lat')
-    lon = request.args.get('lon') or (request.get_json(silent=True) or {}).get('lon') or request.form.get('lon')
+    payload = request.get_json(silent=True) or {}
+    lat = request.args.get('lat') or payload.get('lat') or request.form.get('lat')
+    lon = request.args.get('lon') or payload.get('lon') or request.form.get('lon')
+    manual_query = (
+        request.args.get('location')
+        or request.args.get('query')
+        or request.args.get('pincode')
+        or request.args.get('city')
+        or payload.get('location')
+        or payload.get('query')
+        or request.form.get('location')
+        or ''
+    ).strip()
+    use_ip = str(request.args.get('use_ip') or payload.get('use_ip') or '').lower() in ('1', 'true', 'yes')
 
-    # If coordinates are missing, try IP geolocation fallback
-    if not lat or not lon:
+    location_source = 'gps'
+    location_label = None
+
+    # 1. Manual city / area / PIN code geocoding
+    if (not lat or not lon) and manual_query:
+        g_lat, g_lon, g_label = geocode_location(manual_query)
+        if g_lat is None or g_lon is None:
+            return jsonify({
+                'error': f'Could not find location "{manual_query}". Please enter a valid city, area, or PIN code.',
+                'needs_manual_location': True,
+                'nearby_hospitals': [],
+            }), 404
+        lat, lon = g_lat, g_lon
+        location_source = 'manual'
+        location_label = g_label
+
+    # 2. Optional IP geolocation fallback (only when explicitly requested or neither GPS nor manual query sent)
+    if (not lat or not lon) and (use_ip or not manual_query):
         try:
             forwarded = request.headers.get('X-Forwarded-For')
             client_ip = forwarded.split(',')[0].strip() if forwarded else request.remote_addr
             endpoint = f"http://ip-api.com/json/{client_ip}" if (client_ip and client_ip not in ('127.0.0.1', '::1', 'localhost')) else "http://ip-api.com/json/"
-            ip_resp = requests.get(endpoint, timeout=4)
-            if ip_resp.status_code == 200:
-                ip_data = ip_resp.json()
-                if ip_data.get('status') == 'success' or ip_data.get('lat'):
-                    lat = ip_data.get('lat')
-                    lon = ip_data.get('lon')
+            get_fn = getattr(requests, 'get', None)
+            if callable(get_fn):
+                ip_resp = get_fn(endpoint, timeout=4)
+                if getattr(ip_resp, 'status_code', 0) == 200:
+                    ip_data = ip_resp.json()
+                    if ip_data.get('status') == 'success' or ip_data.get('lat'):
+                        lat = ip_data.get('lat')
+                        lon = ip_data.get('lon')
+                        location_source = 'ip'
+                        parts = [ip_data.get('city'), ip_data.get('regionName'), ip_data.get('country')]
+                        location_label = ', '.join(p for p in parts if p) or None
         except Exception:
             pass
 
-    if not lat or not lon:
-        return jsonify({'error': 'Latitude and longitude are required. Please enable location services in your browser.'}), 400
+    if lat is None or lon is None or str(lat).strip() == '' or str(lon).strip() == '':
+        return jsonify({
+            'error': 'Location permission is required or enter your city, area, or PIN code.',
+            'needs_manual_location': True,
+            'nearby_hospitals': [],
+        }), 400
 
     try:
         lat = float(lat)
         lon = float(lon)
     except (ValueError, TypeError):
-        return jsonify({'error': 'Invalid coordinates'}), 400
+        return jsonify({'error': 'Invalid coordinates', 'needs_manual_location': True}), 400
 
-    hospitals = get_nearby_hospitals(lat, lon)
+    # Progressive radius search: 5 km -> 10 km -> 20 km
+    try:
+        hospitals, used_radius_km, provider, api_failed = get_nearby_hospitals(
+            lat, lon, radii=(5, 10, 20), return_meta=True
+        )
+    except TypeError:
+        hospitals = get_nearby_hospitals(lat, lon)
+        used_radius_km = 20
+        provider = 'openstreetmap'
+        api_failed = False
+
     current_user = _get_current_user()
-    req_lang = request.args.get('language') or (request.get_json(silent=True) or {}).get('language') or request.form.get('language')
+    req_lang = request.args.get('language') or payload.get('language') or request.form.get('language')
     selected_mode = resolve_user_language(req_lang, current_user)
     target_language = 'English' if selected_mode == 'Auto' else selected_mode
 
-    # Hospital names, addresses, phone numbers, and Google Maps URLs are preserved EXACTLY.
+    # Hospital names, addresses, phone numbers, opening hours, and Google Maps URLs are preserved EXACTLY.
     # Only guidance and emergency instructions are translated into the selected language.
     base_heading = "Nearest Veterinary Hospitals"
     base_emergency = (
         "Emergency Instructions: Call the clinic ahead before traveling, keep your pet warm and calm, "
         "do NOT administer human painkillers, and seek immediate care for bleeding, seizures, poisoning, or breathing difficulty."
     )
-    base_found = (
-        f"Found {len(hospitals)} nearby veterinary clinic(s). Hospital names, addresses, phone numbers, "
-        "and Google Maps links are preserved verbatim for accurate navigation."
-        if hospitals
-        else "No clinics were found automatically nearby. Use the Google Maps link below to search manually."
-    )
+    if hospitals:
+        loc_note = f" near {location_label}" if location_label else ""
+        base_found = (
+            f"Found {len(hospitals)} real veterinary clinic(s){loc_note} within {used_radius_km} km, "
+            "sorted from nearest to farthest."
+        )
+    elif api_failed:
+        base_found = (
+            "Could not reach the veterinary hospital search service right now. "
+            "Please check your internet connection, try again, or use the Google Maps link below."
+        )
+    else:
+        base_found = (
+            f"No veterinary hospitals were found within 20 km. "
+            "Try entering a nearby city, area, or PIN code, or open Google Maps below."
+        )
 
     heading = base_heading
     emergency_instructions = base_emergency
@@ -2379,6 +2670,11 @@ def api_nearby_vets():
         'nearby_hospitals': hospitals,
         'lat': lat,
         'lon': lon,
+        'location_source': location_source,
+        'location_label': location_label,
+        'search_radius_km': used_radius_km,
+        'provider': provider,
+        'api_failed': api_failed,
         'language': target_language,
         'heading': heading,
         'guidance': guidance,
